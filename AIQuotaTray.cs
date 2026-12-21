@@ -65,8 +65,27 @@ namespace AIQuotaTray
         public const uint SWP_NOSIZE = 0x0001;
         public const uint SWP_NOACTIVATE = 0x0010;
 
+        [DllImport("shell32.dll")]
+        static extern int SHQueryUserNotificationState(out int pquns);
+
+        // 1: user not present, 2: busy/fullscreen, 3: D3D fullscreen (games), 4: presentation,
+        // 5: accepts notifications, 6: quiet time (Focus Assist), 7: windows store app
+        static int UserNotificationState()
+        {
+            try
+            {
+                int st;
+                if (SHQueryUserNotificationState(out st) == 0) return st;
+            }
+            catch { }
+            return 5;
+        }
+
         public static bool IsForegroundFullscreen()
         {
+            int st = UserNotificationState();
+            if (st == 2 || st == 3 || st == 4) return true;
+
             IntPtr fg = GetForegroundWindow();
             if (fg == IntPtr.Zero) return false;
             var sb = new StringBuilder(64);
@@ -75,8 +94,19 @@ namespace AIQuotaTray
             if (cls == "Shell_TrayWnd" || cls == "Progman" || cls == "WorkerW") return false;
             RECT r;
             if (!GetWindowRect(fg, out r)) return false;
-            var scr = Screen.PrimaryScreen.Bounds;
+            Rectangle scr;
+            try { scr = Screen.FromHandle(fg).Bounds; }
+            catch { scr = Screen.PrimaryScreen.Bounds; }
             return r.Left <= scr.Left && r.Top <= scr.Top && r.Right >= scr.Right && r.Bottom >= scr.Bottom;
+        }
+
+        // Never pop windows, toasts or spawn helper processes while gaming, presenting,
+        // in Focus Assist, or when the user is away.
+        public static bool ShouldSuppressPopups()
+        {
+            int st = UserNotificationState();
+            if (st == 1 || st == 6) return true;
+            return IsForegroundFullscreen();
         }
 
         public static byte[] Read(string target)
@@ -757,6 +787,25 @@ namespace AIQuotaTray
         public static void ClearBackoff()
         {
             _claudeBackoffUntil = DateTime.MinValue;
+            _lastAgyRun = DateTime.MinValue;
+        }
+
+        static DateTime _lastAgyRun = DateTime.MinValue;
+
+        static bool CopyGeminiFromCache(QuotaResult res)
+        {
+            if (_lastGood == null || !_lastGood.GeminiSessionLeft.HasValue) return false;
+            res.GeminiSessionLeft = _lastGood.GeminiSessionLeft;
+            res.GeminiSessionReset = _lastGood.GeminiSessionReset;
+            res.GeminiWeeklyLeft = _lastGood.GeminiWeeklyLeft;
+            res.GeminiWeeklyReset = _lastGood.GeminiWeeklyReset;
+            res.GeminiWeeklyResetAt = _lastGood.GeminiWeeklyResetAt;
+            res.AgSessionLeft = _lastGood.AgSessionLeft;
+            res.AgSessionReset = _lastGood.AgSessionReset;
+            res.AgWeeklyLeft = _lastGood.AgWeeklyLeft;
+            res.AgWeeklyReset = _lastGood.AgWeeklyReset;
+            res.GeminiOk = true;
+            return true;
         }
 
         static string RefreshClaudeToken(string credPath, Dictionary<string, object> root, Dictionary<string, object> oauth)
@@ -1015,10 +1064,13 @@ namespace AIQuotaTray
         {
             try
             {
-                // Never spawn an external console process during fullscreen apps/games
-                if (WinCred.IsForegroundFullscreen()) return false;
+                // The agy CLI is only a rare last-resort fallback: never while gaming/presenting/Focus Assist,
+                // and at most once every 10 minutes. In between, the last known good values are served.
+                if (WinCred.ShouldSuppressPopups() || (DateTime.UtcNow - _lastAgyRun).TotalMinutes < 10)
+                    return CopyGeminiFromCache(res);
                 string agy = FindAgyExe();
                 if (string.IsNullOrEmpty(agy)) return false;
+                _lastAgyRun = DateTime.UtcNow;
                 var psi = new ProcessStartInfo
                 {
                     FileName = agy,
@@ -1232,6 +1284,435 @@ namespace AIQuotaTray
         }
     }
 
+    class NotificationEntry
+    {
+        public string Time { get; set; }
+        public string Title { get; set; }
+        public string Message { get; set; }
+        public string Kind { get; set; }
+        public bool Read { get; set; }
+    }
+
+    static class NotificationLog
+    {
+        const int MaxEntries = 50;
+        static readonly object _sync = new object();
+        static readonly JavaScriptSerializer _ser = new JavaScriptSerializer();
+        static List<NotificationEntry> _items;
+
+        static string FilePath
+        {
+            get
+            {
+                string dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "AIQuota");
+                Directory.CreateDirectory(dir);
+                return Path.Combine(dir, "notifications.json");
+            }
+        }
+
+        static void EnsureLoaded()
+        {
+            if (_items != null) return;
+            _items = new List<NotificationEntry>();
+            try
+            {
+                if (!File.Exists(FilePath)) return;
+                string json = File.ReadAllText(FilePath, Encoding.UTF8);
+                var list = _ser.Deserialize<List<NotificationEntry>>(json);
+                if (list != null) _items = list;
+            }
+            catch { }
+        }
+
+        static void SaveLocked()
+        {
+            try
+            {
+                string tmp = FilePath + ".tmp";
+                File.WriteAllText(tmp, _ser.Serialize(_items), Encoding.UTF8);
+                if (File.Exists(FilePath)) File.Delete(FilePath);
+                File.Move(tmp, FilePath);
+            }
+            catch { }
+        }
+
+        public static void Add(string title, string message, string kind)
+        {
+            lock (_sync)
+            {
+                EnsureLoaded();
+                _items.Insert(0, new NotificationEntry
+                {
+                    Time = DateTime.Now.ToString("dd.MM HH:mm"),
+                    Title = title ?? "",
+                    Message = message ?? "",
+                    Kind = string.IsNullOrEmpty(kind) ? "info" : kind,
+                    Read = false
+                });
+                if (_items.Count > MaxEntries)
+                    _items.RemoveRange(MaxEntries, _items.Count - MaxEntries);
+                SaveLocked();
+            }
+        }
+
+        public static int UnreadCount()
+        {
+            lock (_sync)
+            {
+                EnsureLoaded();
+                int c = 0;
+                foreach (var n in _items) if (!n.Read) c++;
+                return c;
+            }
+        }
+
+        public static List<NotificationEntry> GetAll()
+        {
+            lock (_sync)
+            {
+                EnsureLoaded();
+                var copy = new List<NotificationEntry>(_items.Count);
+                foreach (var n in _items)
+                {
+                    copy.Add(new NotificationEntry
+                    {
+                        Time = n.Time,
+                        Title = n.Title,
+                        Message = n.Message,
+                        Kind = n.Kind,
+                        Read = n.Read
+                    });
+                }
+                return copy;
+            }
+        }
+
+        public static void MarkAllRead()
+        {
+            lock (_sync)
+            {
+                EnsureLoaded();
+                bool changed = false;
+                foreach (var n in _items)
+                {
+                    if (!n.Read) { n.Read = true; changed = true; }
+                }
+                if (changed) SaveLocked();
+            }
+        }
+
+        public static void Clear()
+        {
+            lock (_sync)
+            {
+                EnsureLoaded();
+                _items.Clear();
+                SaveLocked();
+            }
+        }
+    }
+
+    class ToastPopupForm : Form
+    {
+        const int DurationMs = 12000;
+        const int TickMs = 100;
+        string _title = "";
+        string _message = "";
+        string _kind = "info";
+        int _elapsedMs;
+        bool _hover;
+        Rectangle _closeRect;
+        System.Windows.Forms.Timer _timer;
+        Action _onOpenHistory;
+
+        protected override bool ShowWithoutActivation { get { return true; } }
+
+        protected override CreateParams CreateParams
+        {
+            get
+            {
+                var cp = base.CreateParams;
+                cp.ExStyle |= 0x08000000 | 0x00000080 | 0x00000008; // NOACTIVATE | TOOLWINDOW | TOPMOST
+                return cp;
+            }
+        }
+
+        public ToastPopupForm(Action onOpenHistory)
+        {
+            _onOpenHistory = onOpenHistory;
+            FormBorderStyle = FormBorderStyle.None;
+            ShowInTaskbar = false;
+            TopMost = true;
+            StartPosition = FormStartPosition.Manual;
+            AutoScaleMode = AutoScaleMode.None;
+            BackColor = Color.FromArgb(24, 28, 39);
+            Size = new Size(340, 88);
+            DoubleBuffered = true;
+
+            _timer = new System.Windows.Forms.Timer { Interval = TickMs };
+            _timer.Tick += (s, e) =>
+            {
+                if (_hover) return;
+                _elapsedMs += TickMs;
+                if (_elapsedMs >= DurationMs)
+                {
+                    _timer.Stop();
+                    Hide();
+                }
+                else
+                {
+                    Invalidate(new Rectangle(0, Height - 4, Width, 4));
+                }
+            };
+
+            MouseEnter += (s, e) => { _hover = true; };
+            MouseLeave += (s, e) =>
+            {
+                _hover = false;
+                if (DurationMs - _elapsedMs < 4000) _elapsedMs = DurationMs - 4000;
+            };
+            MouseMove += (s, e) =>
+            {
+                _hover = true;
+                Cursor = Cursors.Hand;
+            };
+            MouseClick += (s, e) =>
+            {
+                _timer.Stop();
+                Hide();
+                if (!_closeRect.Contains(e.Location) && _onOpenHistory != null)
+                    _onOpenHistory();
+            };
+        }
+
+        public void ShowToast(string title, string message, string kind)
+        {
+            _title = title ?? "";
+            _message = message ?? "";
+            _kind = string.IsNullOrEmpty(kind) ? "info" : kind;
+            _elapsedMs = 0;
+            _hover = false;
+
+            using (var g = CreateGraphics())
+            using (var fMsg = new Font("Segoe UI", 8.8f))
+            {
+                var sz = g.MeasureString(_message, fMsg, 296);
+                int h = Math.Max(78, Math.Min(150, 44 + (int)Math.Ceiling(sz.Height) + 12));
+                Size = new Size(340, h);
+            }
+
+            var wa = ProviderPrefs.GetTargetScreen().WorkingArea;
+            Location = new Point(wa.Right - Width - 14, wa.Bottom - Height - 14);
+            _closeRect = new Rectangle(Width - 28, 6, 22, 22);
+
+            if (!Visible) Show();
+            WinCred.SetWindowPos(Handle, WinCred.HWND_TOPMOST, 0, 0, 0, 0,
+                WinCred.SWP_NOMOVE | WinCred.SWP_NOSIZE | WinCred.SWP_NOACTIVATE);
+            Invalidate();
+            _timer.Stop();
+            _timer.Start();
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            var g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
+
+            Color accent = _kind == "warn" ? Color.FromArgb(245, 158, 11) : Color.FromArgb(56, 189, 248);
+
+            using (var pen = new Pen(Color.FromArgb(54, 62, 82), 1))
+                g.DrawRectangle(pen, 0, 0, Width - 1, Height - 1);
+
+            using (var bBar = new SolidBrush(accent))
+                g.FillRectangle(bBar, 0, 0, 4, Height);
+
+            using (var fTitle = new Font("Segoe UI Semibold", 9.3f))
+            using (var fMsg = new Font("Segoe UI", 8.8f))
+            using (var fClose = new Font("Segoe UI", 9f))
+            using (var bTitle = new SolidBrush(Color.White))
+            using (var bMsg = new SolidBrush(Color.FromArgb(203, 213, 225)))
+            using (var bDim = new SolidBrush(Color.FromArgb(148, 163, 184)))
+            {
+                g.DrawString(_title, fTitle, bTitle, new RectangleF(14, 10, Width - 48, 22));
+                g.DrawString("✕", fClose, bDim, _closeRect.X + 4, _closeRect.Y + 2);
+                g.DrawString(_message, fMsg, bMsg, new RectangleF(14, 34, Width - 28, Height - 44));
+            }
+
+            // Progress bar along the bottom edge
+            float frac = Math.Max(0f, 1f - (float)_elapsedMs / DurationMs);
+            int pw = (int)Math.Round((Width - 4) * frac);
+            using (var bTrack = new SolidBrush(Color.FromArgb(36, 42, 58)))
+                g.FillRectangle(bTrack, 4, Height - 3, Width - 4, 3);
+            using (var bProg = new SolidBrush(accent))
+                g.FillRectangle(bProg, 4, Height - 3, pw, 3);
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing && _timer != null) { _timer.Stop(); _timer.Dispose(); }
+            base.Dispose(disposing);
+        }
+    }
+
+    class HistoryForm : Form
+    {
+        Panel _listPanel;
+        Action _onChanged;
+
+        public HistoryForm(Action onChanged)
+        {
+            _onChanged = onChanged;
+            try { Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { }
+            Text = "AI Quota — Bildirim Geçmişi";
+            AutoScaleMode = AutoScaleMode.None;
+            Font = new Font("Segoe UI", 9f);
+            ClientSize = new Size(420, 440);
+            FormBorderStyle = FormBorderStyle.FixedDialog;
+            MaximizeBox = false;
+            StartPosition = FormStartPosition.CenterScreen;
+            BackColor = Color.FromArgb(20, 23, 31);
+            ForeColor = Color.FromArgb(241, 245, 249);
+            TopMost = true;
+
+            var lblTitle = new Label
+            {
+                Text = "Bildirim Geçmişi",
+                Font = new Font("Segoe UI Semibold", 11f),
+                ForeColor = Color.White,
+                Location = new Point(16, 12),
+                AutoSize = true
+            };
+            Controls.Add(lblTitle);
+
+            _listPanel = new Panel
+            {
+                Location = new Point(16, 44),
+                Size = new Size(388, 342),
+                AutoScroll = true,
+                BackColor = Color.FromArgb(20, 23, 31)
+            };
+            Controls.Add(_listPanel);
+
+            var btnClear = new Button
+            {
+                Text = "Geçmişi Temizle",
+                Location = new Point(16, 396),
+                Size = new Size(136, 30),
+                FlatStyle = FlatStyle.Flat,
+                BackColor = Color.FromArgb(46, 54, 72),
+                ForeColor = Color.White,
+                Cursor = Cursors.Hand
+            };
+            btnClear.FlatAppearance.BorderSize = 0;
+            btnClear.Click += (s, e) =>
+            {
+                NotificationLog.Clear();
+                ReloadList();
+                if (_onChanged != null) _onChanged();
+            };
+
+            var btnClose = new Button
+            {
+                Text = "Kapat",
+                Location = new Point(312, 396),
+                Size = new Size(92, 30),
+                FlatStyle = FlatStyle.Flat,
+                BackColor = Color.FromArgb(37, 99, 235),
+                ForeColor = Color.White,
+                Cursor = Cursors.Hand
+            };
+            btnClose.FlatAppearance.BorderSize = 0;
+            btnClose.Click += (s, e) => Close();
+
+            Controls.Add(btnClear);
+            Controls.Add(btnClose);
+
+            NotificationLog.MarkAllRead();
+            ReloadList();
+            if (_onChanged != null) _onChanged();
+        }
+
+        public void ReloadList()
+        {
+            _listPanel.SuspendLayout();
+            _listPanel.Controls.Clear();
+            var items = NotificationLog.GetAll();
+            if (items.Count == 0)
+            {
+                _listPanel.Controls.Add(new Label
+                {
+                    Text = "Henüz kayıtlı bildirim yok.",
+                    ForeColor = Color.FromArgb(148, 163, 184),
+                    Location = new Point(4, 10),
+                    AutoSize = true
+                });
+                _listPanel.ResumeLayout();
+                return;
+            }
+
+            int y = 0;
+            int cardW = 368;
+            foreach (var n in items)
+            {
+                Color accent = n.Kind == "warn" ? Color.FromArgb(245, 158, 11) : Color.FromArgb(56, 189, 248);
+                int msgH = 34;
+                using (var g = CreateGraphics())
+                using (var fMsg = new Font("Segoe UI", 8.5f))
+                {
+                    var sz = g.MeasureString(n.Message ?? "", fMsg, cardW - 24);
+                    msgH = Math.Max(20, (int)Math.Ceiling(sz.Height) + 4);
+                }
+                int cardH = 30 + msgH + 8;
+
+                var card = new Panel
+                {
+                    Location = new Point(0, y),
+                    Size = new Size(cardW, cardH),
+                    BackColor = Color.FromArgb(27, 31, 43)
+                };
+                var bar = new Panel
+                {
+                    Location = new Point(0, 0),
+                    Size = new Size(3, cardH),
+                    BackColor = accent
+                };
+                var lblT = new Label
+                {
+                    Text = n.Title ?? "",
+                    Font = new Font("Segoe UI Semibold", 9f),
+                    ForeColor = Color.White,
+                    Location = new Point(12, 7),
+                    Size = new Size(cardW - 102, 18)
+                };
+                var lblTime = new Label
+                {
+                    Text = n.Time ?? "",
+                    Font = new Font("Segoe UI", 7.8f),
+                    ForeColor = Color.FromArgb(148, 163, 184),
+                    Location = new Point(cardW - 86, 8),
+                    Size = new Size(76, 16),
+                    TextAlign = ContentAlignment.TopRight
+                };
+                var lblM = new Label
+                {
+                    Text = n.Message ?? "",
+                    Font = new Font("Segoe UI", 8.5f),
+                    ForeColor = Color.FromArgb(203, 213, 225),
+                    Location = new Point(12, 28),
+                    Size = new Size(cardW - 22, msgH)
+                };
+                card.Controls.Add(bar);
+                card.Controls.Add(lblT);
+                card.Controls.Add(lblTime);
+                card.Controls.Add(lblM);
+                _listPanel.Controls.Add(card);
+                y += cardH + 7;
+            }
+            _listPanel.ResumeLayout();
+        }
+    }
+
     class PopupForm : Form
     {
         QuotaResult _data = new QuotaResult();
@@ -1239,8 +1720,10 @@ namespace AIQuotaTray
         bool _agExpanded = false;
         Action _onRefresh;
         Action _onOpenSetup;
+        Action _onOpenHistory;
         Rectangle _refreshRect;
         Rectangle _setupRect;
+        Rectangle _historyRect;
         Rectangle _agToggleRect;
         const int BaseW = 328;
         int _baseH = 382;
@@ -1250,10 +1733,11 @@ namespace AIQuotaTray
             return Math.Max(1.0f, Math.Min(1.6f, ProviderPrefs.PillFontSize / 10.0f));
         }
 
-        public PopupForm(Action onRefresh, Action onOpenSetup)
+        public PopupForm(Action onRefresh, Action onOpenSetup, Action onOpenHistory)
         {
             _onRefresh = onRefresh;
             _onOpenSetup = onOpenSetup;
+            _onOpenHistory = onOpenHistory;
             FormBorderStyle = FormBorderStyle.None;
             ShowInTaskbar = false;
             TopMost = true;
@@ -1277,6 +1761,11 @@ namespace AIQuotaTray
                     Hide();
                     _onOpenSetup();
                 }
+                else if (_historyRect.Contains(pt) && _onOpenHistory != null)
+                {
+                    Hide();
+                    _onOpenHistory();
+                }
                 else if (_agToggleRect.Contains(pt))
                 {
                     _agExpanded = !_agExpanded;
@@ -1288,7 +1777,7 @@ namespace AIQuotaTray
             {
                 float s2 = PopupScale();
                 var pt = new Point((int)(e.X / s2), (int)(e.Y / s2));
-                Cursor = (_refreshRect.Contains(pt) || _setupRect.Contains(pt) || _agToggleRect.Contains(pt))
+                Cursor = (_refreshRect.Contains(pt) || _setupRect.Contains(pt) || _historyRect.Contains(pt) || _agToggleRect.Contains(pt))
                     ? Cursors.Hand : Cursors.Default;
             };
         }
@@ -1463,13 +1952,22 @@ namespace AIQuotaTray
             using (var bWhite = new SolidBrush(Color.FromArgb(241, 245, 249)))
                 g.DrawString("AI Quota", fHead, bWhite, 28, 10);
 
-            // Settings & Refresh buttons
+            // History, Settings & Refresh buttons
+            _historyRect = new Rectangle(w - 168, 9, 25, 22);
             _setupRect = new Rectangle(w - 138, 9, 60, 22);
             _refreshRect = new Rectangle(w - 72, 9, 58, 22);
             using (var bBtn = new SolidBrush(Color.FromArgb(30, 35, 48)))
             using (var fBtn = new Font("Segoe UI", 8f))
+            using (var fBell = new Font("Segoe UI Symbol", 8.2f))
             using (var bTxt = new SolidBrush(Color.FromArgb(148, 163, 184)))
             {
+                FillRounded(g, bBtn, _historyRect, 5);
+                g.DrawString("🔔", fBell, bTxt, _historyRect.X + 4, _historyRect.Y + 3);
+                if (NotificationLog.UnreadCount() > 0)
+                {
+                    using (var bUnread = new SolidBrush(Color.FromArgb(239, 68, 68)))
+                        g.FillEllipse(bUnread, _historyRect.Right - 7, _historyRect.Y + 1, 6, 6);
+                }
                 FillRounded(g, bBtn, _setupRect, 5);
                 g.DrawString("⚙ Ayarlar", fBtn, bTxt, _setupRect.X + 6, _setupRect.Y + 3);
                 FillRounded(g, bBtn, _refreshRect, 5);
@@ -2068,15 +2566,14 @@ namespace AIQuotaTray
             _onDone = onDone;
             _onSnap = onSnap;
             Text = "AI Quota — Ayarlar & AI Kurulumu";
-            Size = new Size(465, 588);
+            AutoScaleMode = AutoScaleMode.None;
+            Font = new Font("Segoe UI", 9f);
+            ClientSize = new Size(456, 556);
             FormBorderStyle = FormBorderStyle.FixedDialog;
             MaximizeBox = false;
             StartPosition = FormStartPosition.CenterScreen;
             BackColor = Color.FromArgb(20, 23, 31);
             ForeColor = Color.FromArgb(241, 245, 249);
-            float uiFont = Math.Max(9f, Math.Min(11.5f, ProviderPrefs.PillFontSize * 0.9f));
-            AutoScaleMode = AutoScaleMode.Font;
-            Font = new Font("Segoe UI", uiFont);
             TopMost = true;
 
             var title = new Label
@@ -2462,7 +2959,7 @@ namespace AIQuotaTray
 
     static class AppUpdater
     {
-        public const string CurrentVersion = "1.0.6";
+        public const string CurrentVersion = "1.0.7";
         const string Repo = "EczaciBey/ai-quota-tray";
         static string _notifiedVersion = "";
 
@@ -2475,7 +2972,7 @@ namespace AIQuotaTray
             return null;
         }
 
-        public static void CheckAndPrompt(bool manual, Form owner, NotifyIcon tray, Action onBeforeInstall)
+        public static void CheckAndPrompt(bool manual, Form owner, Action<string, string, string> onNotify, Action onBeforeInstall)
         {
             Task.Run(() =>
             {
@@ -2531,14 +3028,14 @@ namespace AIQuotaTray
 
                     if (!manual)
                     {
-                        if (tray != null && _notifiedVersion != tag && !WinCred.IsForegroundFullscreen())
+                        if (_notifiedVersion != tag)
                         {
                             _notifiedVersion = tag;
-                            if (owner != null && !owner.IsDisposed)
-                                owner.BeginInvoke((Action)(() => tray.ShowBalloonTip(7000,
+                            if (owner != null && !owner.IsDisposed && onNotify != null)
+                                owner.BeginInvoke((Action)(() => onNotify(
                                     "AI Quota Güncellemesi Var!",
                                     "Yeni sürüm (" + tag + ") yayında. Güncellemek için Ayarlar → Güncelleme butonuna basın.",
-                                    ToolTipIcon.Info)));
+                                    "info")));
                         }
                         return;
                     }
@@ -2596,6 +3093,8 @@ namespace AIQuotaTray
         IntPtr _iconHandle = IntPtr.Zero;
         PopupForm _popup;
         SetupForm _setup;
+        HistoryForm _history;
+        ToastPopupForm _toast;
         TaskbarPillForm _pill;
         System.Windows.Forms.Timer _timer;
         bool _refreshing;
@@ -2605,13 +3104,15 @@ namespace AIQuotaTray
         {
             try { ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12 | (SecurityProtocolType)12288; }
             catch { ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12; }
-            _popup = new PopupForm(() => { QuotaFetcher.ClearBackoff(); RefreshAsync(); }, OpenSetup);
+            _toast = new ToastPopupForm(OpenHistory);
+            _popup = new PopupForm(() => { QuotaFetcher.ClearBackoff(); RefreshAsync(); }, OpenSetup, OpenHistory);
             var h = _popup.Handle;
             _popup.UpdateHeightAndReposition();
 
             var menu = new ContextMenuStrip();
             menu.Items.Add("Detay Paneli Aç / Kapat", null, (s, e) => TogglePopup(null));
             menu.Items.Add("Şimdi Yenile", null, (s, e) => { QuotaFetcher.ClearBackoff(); RefreshAsync(); });
+            menu.Items.Add("Bildirim Geçmişi", null, (s, e) => OpenHistory());
             menu.Items.Add("Ayarlar...", null, (s, e) => OpenSetup());
             menu.Items.Add(new ToolStripSeparator());
             menu.Items.Add("Çıkış", null, (s, e) => ExitApp());
@@ -2643,13 +3144,13 @@ namespace AIQuotaTray
                 bootTimer.Stop();
                 bootTimer.Dispose();
                 if (!_lastOk) RefreshAsync();
-                AppUpdater.CheckAndPrompt(false, _popup, _tray, ExitApp);
+                AppUpdater.CheckAndPrompt(false, _popup, Notify, ExitApp);
             };
             bootTimer.Start();
 
             // Periodic update check every 6 hours
             var updTimer = new System.Windows.Forms.Timer { Interval = 6 * 60 * 60 * 1000 };
-            updTimer.Tick += (s, e) => AppUpdater.CheckAndPrompt(false, _popup, _tray, ExitApp);
+            updTimer.Tick += (s, e) => AppUpdater.CheckAndPrompt(false, _popup, Notify, ExitApp);
             updTimer.Start();
 
             RefreshAsync();
@@ -2675,6 +3176,33 @@ namespace AIQuotaTray
             _timer.Interval = ProviderPrefs.RefreshMinutes * 60000;
             QuotaFetcher.ClearBackoff();
             RefreshAsync();
+        }
+
+        void OpenHistory()
+        {
+            if (_history == null || _history.IsDisposed)
+            {
+                _history = new HistoryForm(() => { if (_popup != null && !_popup.IsDisposed) _popup.Invalidate(); });
+                _history.Show();
+            }
+            else
+            {
+                NotificationLog.MarkAllRead();
+                _history.ReloadList();
+                _history.Show();
+                _history.Activate();
+                if (_popup != null && !_popup.IsDisposed) _popup.Invalidate();
+            }
+        }
+
+        void Notify(string title, string message, string kind)
+        {
+            NotificationLog.Add(title, message, kind);
+            if (_popup != null && !_popup.IsDisposed) _popup.Invalidate();
+            if (_history != null && !_history.IsDisposed && _history.Visible)
+                _history.ReloadList();
+            if (!WinCred.ShouldSuppressPopups() && _toast != null && !_toast.IsDisposed)
+                _toast.ShowToast(title, message, kind);
         }
 
         void OpenSetup()
@@ -2742,12 +3270,12 @@ namespace AIQuotaTray
         {
             if (!ProviderPrefs.LowQuotaAlerts || !ok || !left.HasValue) return;
             if (left.Value >= 25) { _lowAlerted.Remove(key); return; }
-            if (left.Value < 20 && !_lowAlerted.Contains(key) && !WinCred.IsForegroundFullscreen())
+            if (left.Value < 20 && !_lowAlerted.Contains(key))
             {
                 _lowAlerted.Add(key);
-                _tray.ShowBalloonTip(7000, "Düşük Kota Uyarısı",
+                Notify("Düşük Kota Uyarısı",
                     label + " kotan %" + left.Value + " seviyesine düştü.",
-                    ToolTipIcon.Warning);
+                    "warn");
             }
         }
 
@@ -2758,11 +3286,11 @@ namespace AIQuotaTray
             if (string.IsNullOrWhiteSpace(prevResetAt)) return;
             DateTimeOffset scheduled;
             if (!DateTimeOffset.TryParse(prevResetAt, out scheduled)) return;
-            if (DateTimeOffset.UtcNow < scheduled.ToUniversalTime().AddMinutes(-5) && !WinCred.IsForegroundFullscreen())
+            if (DateTimeOffset.UtcNow < scheduled.ToUniversalTime().AddMinutes(-5))
             {
-                _tray.ShowBalloonTip(7000, providerName + " Erken Sıfırlandı!",
+                Notify(providerName + " Erken Sıfırlandı!",
                     "Haftalık kotan planlanan zamandan önce yenilendi: %" + prevLeft.Value + " → %" + newLeft.Value,
-                    ToolTipIcon.Info);
+                    "info");
             }
         }
 
@@ -2791,26 +3319,23 @@ namespace AIQuotaTray
                     if (uX) parts.Add(res.CodexPrimaryLeft.HasValue ? ("X:" + res.CodexPrimaryLeft + "%" + (res.CodexSecondaryLeft.HasValue ? "/" + res.CodexSecondaryLeft + "%" : "")) : "X:—");
                     _tray.Text = TrimTip(parts.Count > 0 ? ("AI Quota | " + string.Join(" | ", parts)) : "AI Quota");
 
-                    // Persistent banked reset alerts (survive PC shutdown via cache.json; silent in fullscreen)
-                    if (!WinCred.IsForegroundFullscreen())
+                    // Persistent banked reset alerts (survive PC shutdown via cache.json; logged even in fullscreen)
+                    if (uC && res.ClaudeOk && res.ClaudeResetCredits.HasValue)
                     {
-                        if (uC && res.ClaudeOk && res.ClaudeResetCredits.HasValue)
+                        if (prev.ClaudeResetCredits.HasValue && res.ClaudeResetCredits.Value > prev.ClaudeResetCredits.Value)
                         {
-                            if (prev.ClaudeResetCredits.HasValue && res.ClaudeResetCredits.Value > prev.ClaudeResetCredits.Value)
-                            {
-                                _tray.ShowBalloonTip(7000, "Claude Banked Reset Geldi!",
-                                    "Yeni reset kredisi tanımlandı: " + res.ClaudeResetCredits.Value + " adet kullanılabilir.",
-                                    ToolTipIcon.Info);
-                            }
+                            Notify("Claude Banked Reset Geldi!",
+                                "Yeni reset kredisi tanımlandı: " + res.ClaudeResetCredits.Value + " adet kullanılabilir.",
+                                "info");
                         }
-                        if (uX && res.CodexOk && res.CodexResetCredits.HasValue)
+                    }
+                    if (uX && res.CodexOk && res.CodexResetCredits.HasValue)
+                    {
+                        if (prev.CodexResetCredits.HasValue && res.CodexResetCredits.Value > prev.CodexResetCredits.Value)
                         {
-                            if (prev.CodexResetCredits.HasValue && res.CodexResetCredits.Value > prev.CodexResetCredits.Value)
-                            {
-                                _tray.ShowBalloonTip(7000, "Codex Banked Reset Geldi!",
-                                    "Yeni reset kredisi tanımlandı: " + res.CodexResetCredits.Value + " adet kullanılabilir.",
-                                    ToolTipIcon.Info);
-                            }
+                            Notify("Codex Banked Reset Geldi!",
+                                "Yeni reset kredisi tanımlandı: " + res.CodexResetCredits.Value + " adet kullanılabilir.",
+                                "info");
                         }
                     }
 
@@ -2834,6 +3359,8 @@ namespace AIQuotaTray
             _tray.Dispose();
             if (_iconHandle != IntPtr.Zero) WinCred.DestroyIcon(_iconHandle);
             _pill.Close();
+            if (_toast != null && !_toast.IsDisposed) _toast.Close();
+            if (_history != null && !_history.IsDisposed) _history.Close();
             _popup.Close();
             ExitThread();
         }

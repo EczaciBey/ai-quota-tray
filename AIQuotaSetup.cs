@@ -16,12 +16,12 @@ namespace AIQuotaSetup
 {
     static class AppInfo
     {
-        public const string Version = "1.0.6";
+        public const string Version = "1.0.7";
         public const string Repo = "EczaciBey/ai-quota-tray";
         public const string DefaultNotes =
-            "• Şerit yüksekliği artık Windows görev çubuğu yüksekliğini aşmaz.\n" +
-            "• Açılan detay paneli ve Ayarlar penceresi de yazı boyutuna göre ölçeklenir.\n" +
-            "• Claude hız sınırında (429) tempo barı ve sıfırlanma saati korunur.";
+            "• Arka plan sessizleştirildi: oyun, sunum ve Odak Yardımı sırasında agy fallback çalıştırılmaz (10 dk soğuma süresi).\n" +
+            "• Okunabilir koyu bildirim kartları (12 sn, fareyle üzerine gelince durur) ve kalıcı Bildirim Geçmişi eklendi (🔔).\n" +
+            "• Ayarlar penceresindeki gereksiz sağ/alt boşluk düzeltildi.";
 
         public static string InstallDir
         {
