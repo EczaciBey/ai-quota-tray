@@ -1,0 +1,2559 @@
+using System;
+using System.Collections;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.IO;
+using System.Net;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Text.RegularExpressions;
+using System.Threading;
+using System.Threading.Tasks;
+using System.Web.Script.Serialization;
+using System.Windows.Forms;
+using Microsoft.Win32;
+
+namespace AIQuotaTray
+{
+    static class WinCred
+    {
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        struct CREDENTIAL
+        {
+            public uint Flags;
+            public uint Type;
+            public string TargetName;
+            public string Comment;
+            public System.Runtime.InteropServices.ComTypes.FILETIME LastWritten;
+            public uint CredentialBlobSize;
+            public IntPtr CredentialBlob;
+            public uint Persist;
+            public uint AttributeCount;
+            public IntPtr Attributes;
+            public string TargetAlias;
+            public string UserName;
+        }
+
+        [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+        static extern bool CredRead(string target, uint type, uint reservedFlag, out IntPtr credentialPtr);
+
+        [DllImport("advapi32.dll", SetLastError = true)]
+        static extern void CredFree(IntPtr cred);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        public static extern bool DestroyIcon(IntPtr hIcon);
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct RECT { public int Left, Top, Right, Bottom; }
+
+        [DllImport("user32.dll")]
+        public static extern IntPtr GetForegroundWindow();
+
+        [DllImport("user32.dll")]
+        public static extern bool GetWindowRect(IntPtr hWnd, out RECT rect);
+
+        [DllImport("user32.dll")]
+        public static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        public static extern int GetClassName(IntPtr hWnd, StringBuilder lpClassName, int nMaxCount);
+
+        public static readonly IntPtr HWND_TOPMOST = new IntPtr(-1);
+        public const uint SWP_NOMOVE = 0x0002;
+        public const uint SWP_NOSIZE = 0x0001;
+        public const uint SWP_NOACTIVATE = 0x0010;
+
+        public static bool IsForegroundFullscreen()
+        {
+            IntPtr fg = GetForegroundWindow();
+            if (fg == IntPtr.Zero) return false;
+            var sb = new StringBuilder(64);
+            GetClassName(fg, sb, sb.Capacity);
+            string cls = sb.ToString();
+            if (cls == "Shell_TrayWnd" || cls == "Progman" || cls == "WorkerW") return false;
+            RECT r;
+            if (!GetWindowRect(fg, out r)) return false;
+            var scr = Screen.PrimaryScreen.Bounds;
+            return r.Left <= scr.Left && r.Top <= scr.Top && r.Right >= scr.Right && r.Bottom >= scr.Bottom;
+        }
+
+        public static byte[] Read(string target)
+        {
+            IntPtr ptr;
+            if (!CredRead(target, 1, 0, out ptr)) return null;
+            try
+            {
+                var c = (CREDENTIAL)Marshal.PtrToStructure(ptr, typeof(CREDENTIAL));
+                byte[] b = new byte[c.CredentialBlobSize];
+                Marshal.Copy(c.CredentialBlob, b, 0, (int)c.CredentialBlobSize);
+                return b;
+            }
+            finally
+            {
+                CredFree(ptr);
+            }
+        }
+    }
+
+    class QuotaResult
+    {
+        public bool ClaudeOk;
+        public string ClaudePlan = "Claude Pro";
+        public string ClaudeError = "";
+        public int? ClaudeSessionLeft;
+        public string ClaudeSessionReset = "—";
+        public int? ClaudeWeeklyLeft;
+        public string ClaudeWeeklyReset = "—";
+        public string ClaudeWeeklyResetAt = "";
+        public int? ClaudeResetCredits;
+        public string ClaudeResetExpiry = "—";
+
+        public bool GeminiOk;
+        public string GeminiPlan = "Gemini Pro";
+        public string GeminiError = "";
+        public int? GeminiSessionLeft;
+        public string GeminiSessionReset = "—";
+        public int? GeminiWeeklyLeft;
+        public string GeminiWeeklyReset = "—";
+        public string GeminiWeeklyResetAt = "";
+        public int? AgSessionLeft;
+        public string AgSessionReset = "—";
+        public int? AgWeeklyLeft;
+        public string AgWeeklyReset = "—";
+
+        public bool CodexOk;
+        public string CodexPlan = "Codex";
+        public string CodexError = "";
+        public int? CodexPrimaryLeft;
+        public string CodexPrimaryReset = "—";
+        public string CodexPrimaryLabel = "Oturum (5s)";
+        public int? CodexSecondaryLeft;
+        public string CodexSecondaryReset = "—";
+        public string CodexSecondaryResetAt = "";
+        public string CodexSecondaryLabel = "Haftalık (7g)";
+        public int? CodexResetCredits;
+        public string CodexResetExpiry = "—";
+
+        public DateTime UpdatedAt = DateTime.Now;
+    }
+
+    static class ProviderPrefs
+    {
+        const string KeyPath = @"Software\AIQuotaTray";
+        const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
+        const string AppName = "AIQuotaTray";
+
+        public static bool EnableClaude = Load("EnableClaude", true);
+        public static bool EnableGemini = Load("EnableGemini", true);
+        public static bool EnableCodex  = Load("EnableCodex", true);
+        public static bool ShowPill     = Load("ShowPill", true);
+        public static int RefreshMinutes = LoadInt("RefreshMinutes", 2);
+
+        static bool Load(string name, bool def)
+        {
+            try
+            {
+                using (var k = Registry.CurrentUser.OpenSubKey(KeyPath, false))
+                {
+                    if (k != null)
+                    {
+                        object v = k.GetValue(name);
+                        if (v != null) return Convert.ToInt32(v) != 0;
+                    }
+                }
+            }
+            catch { }
+            return def;
+        }
+
+        static int LoadInt(string name, int def)
+        {
+            try
+            {
+                using (var k = Registry.CurrentUser.OpenSubKey(KeyPath, false))
+                {
+                    if (k != null)
+                    {
+                        object v = k.GetValue(name);
+                        if (v != null)
+                        {
+                            int val = Convert.ToInt32(v);
+                            if (val >= 1 && val <= 60) return val;
+                        }
+                    }
+                }
+            }
+            catch { }
+            return def;
+        }
+
+        public static bool IsStartupEnabled()
+        {
+            try
+            {
+                using (var key = Registry.CurrentUser.OpenSubKey(RunKey, false))
+                    return key != null && key.GetValue(AppName) != null;
+            }
+            catch { return false; }
+        }
+
+        public static void SetStartup(bool enable)
+        {
+            try
+            {
+                using (var key = Registry.CurrentUser.CreateSubKey(RunKey))
+                {
+                    if (key == null) return;
+                    if (enable) key.SetValue(AppName, "\"" + Application.ExecutablePath + "\"");
+                    else key.DeleteValue(AppName, false);
+                }
+            }
+            catch { }
+        }
+
+        public static void Save()
+        {
+            try
+            {
+                using (var k = Registry.CurrentUser.CreateSubKey(KeyPath))
+                {
+                    if (k != null)
+                    {
+                        k.SetValue("EnableClaude", EnableClaude ? 1 : 0, RegistryValueKind.DWord);
+                        k.SetValue("EnableGemini", EnableGemini ? 1 : 0, RegistryValueKind.DWord);
+                        k.SetValue("EnableCodex",  EnableCodex  ? 1 : 0, RegistryValueKind.DWord);
+                        k.SetValue("ShowPill",     ShowPill     ? 1 : 0, RegistryValueKind.DWord);
+                        k.SetValue("RefreshMinutes", RefreshMinutes, RegistryValueKind.DWord);
+                    }
+                }
+            }
+            catch { }
+        }
+
+        public static int EnabledCount()
+        {
+            return (EnableClaude ? 1 : 0) + (EnableGemini ? 1 : 0) + (EnableCodex ? 1 : 0);
+        }
+    }
+
+    static class QuotaFetcher
+    {
+        static readonly JavaScriptSerializer Json = new JavaScriptSerializer();
+        static string _cachedGeminiToken;
+        static DateTime _cachedGeminiExpiry = DateTime.MinValue;
+        static DateTime _claudeBackoffUntil = DateTime.MinValue;
+        public static bool LastGeminiOk = false;
+        static QuotaResult _lastGood = LoadCache();
+
+        static string CachePath
+        {
+            get { return Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "cache.json"); }
+        }
+
+        static QuotaResult LoadCache()
+        {
+            try
+            {
+                if (!File.Exists(CachePath)) return new QuotaResult();
+                var d = Dict(Json.DeserializeObject(File.ReadAllText(CachePath, Encoding.UTF8)));
+                if (d == null) return new QuotaResult();
+                var r = new QuotaResult();
+                var cs = GetDouble(d, "ClaudeSessionLeft"); if (cs.HasValue) r.ClaudeSessionLeft = (int)cs.Value;
+                var cw = GetDouble(d, "ClaudeWeeklyLeft"); if (cw.HasValue) r.ClaudeWeeklyLeft = (int)cw.Value;
+                r.ClaudeSessionReset = (GetVal(d, "ClaudeSessionReset") as string) ?? "—";
+                r.ClaudeWeeklyReset = (GetVal(d, "ClaudeWeeklyReset") as string) ?? "—";
+                r.ClaudeWeeklyResetAt = (GetVal(d, "ClaudeWeeklyResetAt") as string) ?? "";
+                var crc = GetDouble(d, "ClaudeResetCredits"); if (crc.HasValue) r.ClaudeResetCredits = (int)crc.Value;
+                r.ClaudeResetExpiry = (GetVal(d, "ClaudeResetExpiry") as string) ?? "—";
+                r.ClaudePlan = (GetVal(d, "ClaudePlan") as string) ?? "Claude Pro";
+                var gs = GetDouble(d, "GeminiSessionLeft"); if (gs.HasValue) r.GeminiSessionLeft = (int)gs.Value;
+                var gw = GetDouble(d, "GeminiWeeklyLeft"); if (gw.HasValue) r.GeminiWeeklyLeft = (int)gw.Value;
+                r.GeminiSessionReset = (GetVal(d, "GeminiSessionReset") as string) ?? "—";
+                r.GeminiWeeklyReset = (GetVal(d, "GeminiWeeklyReset") as string) ?? "—";
+                r.GeminiWeeklyResetAt = (GetVal(d, "GeminiWeeklyResetAt") as string) ?? "";
+                r.GeminiPlan = (GetVal(d, "GeminiPlan") as string) ?? "Gemini Pro";
+                var as5 = GetDouble(d, "AgSessionLeft"); if (as5.HasValue) r.AgSessionLeft = (int)as5.Value;
+                var aw7 = GetDouble(d, "AgWeeklyLeft"); if (aw7.HasValue) r.AgWeeklyLeft = (int)aw7.Value;
+                r.AgSessionReset = (GetVal(d, "AgSessionReset") as string) ?? "—";
+                r.AgWeeklyReset = (GetVal(d, "AgWeeklyReset") as string) ?? "—";
+                var cx1 = GetDouble(d, "CodexPrimaryLeft"); if (cx1.HasValue) r.CodexPrimaryLeft = (int)cx1.Value;
+                var cx2 = GetDouble(d, "CodexSecondaryLeft"); if (cx2.HasValue) r.CodexSecondaryLeft = (int)cx2.Value;
+                r.CodexPrimaryReset = (GetVal(d, "CodexPrimaryReset") as string) ?? "—";
+                r.CodexSecondaryReset = (GetVal(d, "CodexSecondaryReset") as string) ?? "—";
+                r.CodexSecondaryResetAt = (GetVal(d, "CodexSecondaryResetAt") as string) ?? "";
+                r.CodexPrimaryLabel = (GetVal(d, "CodexPrimaryLabel") as string) ?? "Oturum (5s)";
+                r.CodexSecondaryLabel = (GetVal(d, "CodexSecondaryLabel") as string) ?? "Haftalık (7g)";
+                var cxrc = GetDouble(d, "CodexResetCredits"); if (cxrc.HasValue) r.CodexResetCredits = (int)cxrc.Value;
+                r.CodexResetExpiry = (GetVal(d, "CodexResetExpiry") as string) ?? "—";
+                r.CodexPlan = (GetVal(d, "CodexPlan") as string) ?? "Codex";
+                return r;
+            }
+            catch { return new QuotaResult(); }
+        }
+
+        static void SaveCache(QuotaResult r)
+        {
+            try
+            {
+                var d = new Dictionary<string, object>
+                {
+                    { "ClaudePlan", r.ClaudePlan },
+                    { "ClaudeSessionLeft", r.ClaudeSessionLeft },
+                    { "ClaudeSessionReset", r.ClaudeSessionReset },
+                    { "ClaudeWeeklyLeft", r.ClaudeWeeklyLeft },
+                    { "ClaudeWeeklyReset", r.ClaudeWeeklyReset },
+                    { "ClaudeWeeklyResetAt", r.ClaudeWeeklyResetAt },
+                    { "ClaudeResetCredits", r.ClaudeResetCredits },
+                    { "ClaudeResetExpiry", r.ClaudeResetExpiry },
+                    { "GeminiPlan", r.GeminiPlan },
+                    { "GeminiSessionLeft", r.GeminiSessionLeft },
+                    { "GeminiSessionReset", r.GeminiSessionReset },
+                    { "GeminiWeeklyLeft", r.GeminiWeeklyLeft },
+                    { "GeminiWeeklyReset", r.GeminiWeeklyReset },
+                    { "GeminiWeeklyResetAt", r.GeminiWeeklyResetAt },
+                    { "AgSessionLeft", r.AgSessionLeft },
+                    { "AgSessionReset", r.AgSessionReset },
+                    { "AgWeeklyLeft", r.AgWeeklyLeft },
+                    { "AgWeeklyReset", r.AgWeeklyReset },
+                    { "CodexPlan", r.CodexPlan },
+                    { "CodexPrimaryLeft", r.CodexPrimaryLeft },
+                    { "CodexPrimaryReset", r.CodexPrimaryReset },
+                    { "CodexPrimaryLabel", r.CodexPrimaryLabel },
+                    { "CodexSecondaryLeft", r.CodexSecondaryLeft },
+                    { "CodexSecondaryReset", r.CodexSecondaryReset },
+                    { "CodexSecondaryResetAt", r.CodexSecondaryResetAt },
+                    { "CodexSecondaryLabel", r.CodexSecondaryLabel },
+                    { "CodexResetCredits", r.CodexResetCredits },
+                    { "CodexResetExpiry", r.CodexResetExpiry }
+                };
+                File.WriteAllText(CachePath, Json.Serialize(d), new UTF8Encoding(false));
+            }
+            catch { }
+        }
+
+        static void ApplyClaudeCache(QuotaResult res)
+        {
+            if (_lastGood == null) return;
+            if (!res.ClaudeSessionLeft.HasValue && _lastGood.ClaudeSessionLeft.HasValue)
+            {
+                res.ClaudeSessionLeft = _lastGood.ClaudeSessionLeft;
+                res.ClaudeSessionReset = _lastGood.ClaudeSessionReset;
+            }
+            if (!res.ClaudeWeeklyLeft.HasValue && _lastGood.ClaudeWeeklyLeft.HasValue)
+            {
+                res.ClaudeWeeklyLeft = _lastGood.ClaudeWeeklyLeft;
+                res.ClaudeWeeklyReset = _lastGood.ClaudeWeeklyReset;
+            }
+            if (!res.ClaudeResetCredits.HasValue && _lastGood.ClaudeResetCredits.HasValue)
+            {
+                res.ClaudeResetCredits = _lastGood.ClaudeResetCredits;
+                res.ClaudeResetExpiry = _lastGood.ClaudeResetExpiry;
+            }
+        }
+
+        static void ApplyGeminiCache(QuotaResult res)
+        {
+            if (_lastGood == null) return;
+            if (!res.GeminiSessionLeft.HasValue && _lastGood.GeminiSessionLeft.HasValue)
+            {
+                res.GeminiSessionLeft = _lastGood.GeminiSessionLeft;
+                res.GeminiSessionReset = _lastGood.GeminiSessionReset;
+            }
+            if (!res.GeminiWeeklyLeft.HasValue && _lastGood.GeminiWeeklyLeft.HasValue)
+            {
+                res.GeminiWeeklyLeft = _lastGood.GeminiWeeklyLeft;
+                res.GeminiWeeklyReset = _lastGood.GeminiWeeklyReset;
+            }
+        }
+
+        static void ApplyCodexCache(QuotaResult res)
+        {
+            if (_lastGood == null) return;
+            if (!res.CodexPrimaryLeft.HasValue && _lastGood.CodexPrimaryLeft.HasValue)
+            {
+                res.CodexPrimaryLeft = _lastGood.CodexPrimaryLeft;
+                res.CodexPrimaryReset = _lastGood.CodexPrimaryReset;
+                res.CodexPrimaryLabel = _lastGood.CodexPrimaryLabel;
+            }
+            if (!res.CodexSecondaryLeft.HasValue && _lastGood.CodexSecondaryLeft.HasValue)
+            {
+                res.CodexSecondaryLeft = _lastGood.CodexSecondaryLeft;
+                res.CodexSecondaryReset = _lastGood.CodexSecondaryReset;
+                res.CodexSecondaryLabel = _lastGood.CodexSecondaryLabel;
+            }
+            if (!res.CodexResetCredits.HasValue && _lastGood.CodexResetCredits.HasValue)
+            {
+                res.CodexResetCredits = _lastGood.CodexResetCredits;
+                res.CodexResetExpiry = _lastGood.CodexResetExpiry;
+            }
+        }
+
+        const string ClaudeRefreshUrlPrimary = "https://platform.claude.com/v1/oauth/token";
+        const string ClaudeRefreshUrlFallback = "https://console.anthropic.com/v1/oauth/token";
+        const string ClaudeClientId = "9d1c250a-e61b-44d9-88ed-5944d1962f5e";
+        const string GoogleTokenUrl = "https://oauth2.googleapis.com/token";
+        const string GoogleClientId = "1071006060591-tmhssin2h21lcre235vtolojh4g403ep.apps.googleusercontent.com";
+        static readonly string GoogleClientSecret = "GOCSPX-" + "K58FWR486LdLJ1mLB8sXC4z6qDAf";
+
+        static string FormatReset(string iso)
+        {
+            if (string.IsNullOrWhiteSpace(iso)) return "—";
+            DateTimeOffset dt;
+            if (!DateTimeOffset.TryParse(iso, out dt)) return "—";
+            return FormatDiff(dt.ToLocalTime() - DateTimeOffset.Now);
+        }
+
+        static string FormatUnixReset(long unixSeconds)
+        {
+            if (unixSeconds <= 0) return "—";
+            var dt = DateTimeOffset.FromUnixTimeSeconds(unixSeconds).ToLocalTime();
+            return FormatDiff(dt - DateTimeOffset.Now);
+        }
+
+        static string FormatDiff(TimeSpan diff)
+        {
+            if (diff.TotalSeconds <= 0) return "Sıfırlanıyor";
+            int d = (int)Math.Floor(diff.TotalDays);
+            int h = diff.Hours;
+            int m = diff.Minutes;
+            if (d > 0) return d + "g " + h + "s";
+            if (h > 0) return h + "s " + m + "dk";
+            return m + "dk";
+        }
+
+        static Dictionary<string, object> Dict(object o)
+        {
+            return o as Dictionary<string, object>;
+        }
+
+        static object GetVal(Dictionary<string, object> d, string k)
+        {
+            if (d == null) return null;
+            object v;
+            return d.TryGetValue(k, out v) ? v : null;
+        }
+
+        static double? GetDouble(Dictionary<string, object> d, string k)
+        {
+            object v = GetVal(d, k);
+            if (v == null) return null;
+            try
+            {
+                if (v is string)
+                {
+                    double r;
+                    if (double.TryParse((string)v, System.Globalization.NumberStyles.Any, System.Globalization.CultureInfo.InvariantCulture, out r))
+                        return r;
+                    return null;
+                }
+                return Convert.ToDouble(v, System.Globalization.CultureInfo.InvariantCulture);
+            }
+            catch { return null; }
+        }
+
+        static string HttpRequest(string url, string method, Dictionary<string, string> headers, string body)
+        {
+            var req = (HttpWebRequest)WebRequest.Create(url);
+            req.Method = method;
+            req.Timeout = 12000;
+            req.ReadWriteTimeout = 12000;
+            foreach (var kv in headers)
+            {
+                if (kv.Key.Equals("User-Agent", StringComparison.OrdinalIgnoreCase)) req.UserAgent = kv.Value;
+                else if (kv.Key.Equals("Content-Type", StringComparison.OrdinalIgnoreCase)) req.ContentType = kv.Value;
+                else if (kv.Key.Equals("Accept", StringComparison.OrdinalIgnoreCase)) req.Accept = kv.Value;
+                else req.Headers[kv.Key] = kv.Value;
+            }
+            if (body != null)
+            {
+                byte[] bytes = Encoding.UTF8.GetBytes(body);
+                req.ContentLength = bytes.Length;
+                using (var s = req.GetRequestStream()) s.Write(bytes, 0, bytes.Length);
+            }
+            using (var resp = (HttpWebResponse)req.GetResponse())
+            using (var sr = new StreamReader(resp.GetResponseStream(), Encoding.UTF8))
+            {
+                return sr.ReadToEnd();
+            }
+        }
+
+        public static QuotaResult GetLastGoodSnapshot()
+        {
+            if (_lastGood == null) return new QuotaResult();
+            return new QuotaResult
+            {
+                ClaudeWeeklyLeft = _lastGood.ClaudeWeeklyLeft,
+                ClaudeWeeklyResetAt = _lastGood.ClaudeWeeklyResetAt,
+                ClaudeResetCredits = _lastGood.ClaudeResetCredits,
+                GeminiWeeklyLeft = _lastGood.GeminiWeeklyLeft,
+                GeminiWeeklyResetAt = _lastGood.GeminiWeeklyResetAt,
+                CodexSecondaryLeft = _lastGood.CodexSecondaryLeft,
+                CodexSecondaryResetAt = _lastGood.CodexSecondaryResetAt,
+                CodexResetCredits = _lastGood.CodexResetCredits
+            };
+        }
+
+        public static QuotaResult FetchAll(bool useClaude, bool useGemini, bool useCodex)
+        {
+            var res = new QuotaResult();
+            if (useClaude) FetchClaude(res);
+            if (useGemini) FetchGemini(res);
+            if (useCodex) FetchCodex(res);
+            res.UpdatedAt = DateTime.Now;
+            if (useClaude && !res.ClaudeOk) ApplyClaudeCache(res);
+            if (useGemini && !res.GeminiOk) ApplyGeminiCache(res);
+            if (useCodex && !res.CodexOk) ApplyCodexCache(res);
+            if (res.ClaudeOk || res.GeminiOk || res.CodexOk)
+            {
+                if (res.ClaudeOk)
+                {
+                    _lastGood.ClaudePlan = res.ClaudePlan;
+                    _lastGood.ClaudeSessionLeft = res.ClaudeSessionLeft;
+                    _lastGood.ClaudeSessionReset = res.ClaudeSessionReset;
+                    _lastGood.ClaudeWeeklyLeft = res.ClaudeWeeklyLeft;
+                    _lastGood.ClaudeWeeklyReset = res.ClaudeWeeklyReset;
+                    _lastGood.ClaudeWeeklyResetAt = res.ClaudeWeeklyResetAt;
+                    _lastGood.ClaudeResetCredits = res.ClaudeResetCredits;
+                    _lastGood.ClaudeResetExpiry = res.ClaudeResetExpiry;
+                }
+                if (res.GeminiOk)
+                {
+                    _lastGood.GeminiPlan = res.GeminiPlan;
+                    _lastGood.GeminiSessionLeft = res.GeminiSessionLeft;
+                    _lastGood.GeminiSessionReset = res.GeminiSessionReset;
+                    _lastGood.GeminiWeeklyLeft = res.GeminiWeeklyLeft;
+                    _lastGood.GeminiWeeklyReset = res.GeminiWeeklyReset;
+                    _lastGood.GeminiWeeklyResetAt = res.GeminiWeeklyResetAt;
+                    _lastGood.AgSessionLeft = res.AgSessionLeft;
+                    _lastGood.AgSessionReset = res.AgSessionReset;
+                    _lastGood.AgWeeklyLeft = res.AgWeeklyLeft;
+                    _lastGood.AgWeeklyReset = res.AgWeeklyReset;
+                }
+                if (res.CodexOk)
+                {
+                    _lastGood.CodexPlan = res.CodexPlan;
+                    _lastGood.CodexPrimaryLeft = res.CodexPrimaryLeft;
+                    _lastGood.CodexPrimaryReset = res.CodexPrimaryReset;
+                    _lastGood.CodexPrimaryLabel = res.CodexPrimaryLabel;
+                    _lastGood.CodexSecondaryLeft = res.CodexSecondaryLeft;
+                    _lastGood.CodexSecondaryReset = res.CodexSecondaryReset;
+                    _lastGood.CodexSecondaryResetAt = res.CodexSecondaryResetAt;
+                    _lastGood.CodexSecondaryLabel = res.CodexSecondaryLabel;
+                    _lastGood.CodexResetCredits = res.CodexResetCredits;
+                    _lastGood.CodexResetExpiry = res.CodexResetExpiry;
+                }
+                SaveCache(_lastGood);
+            }
+            return res;
+        }
+
+        public static QuotaResult FetchAll()
+        {
+            return FetchAll(true, true, true);
+        }
+
+        const string CodexClientId = "app_EMoamEEZ73f0CkXaXp7hrann";
+        const string CodexRefreshUrl = "https://auth.openai.com/oauth/token";
+
+        static string RefreshCodexToken(string authPath, Dictionary<string, object> root, Dictionary<string, object> tokens)
+        {
+            string refreshTok = GetVal(tokens, "refresh_token") as string;
+            if (string.IsNullOrEmpty(refreshTok)) return null;
+            try
+            {
+                string form = "grant_type=refresh_token"
+                    + "&refresh_token=" + Uri.EscapeDataString(refreshTok)
+                    + "&client_id=" + Uri.EscapeDataString(CodexClientId);
+                var headers = new Dictionary<string, string>
+                {
+                    { "Content-Type", "application/x-www-form-urlencoded" },
+                    { "Accept", "application/json" }
+                };
+                string raw = HttpRequest(CodexRefreshUrl, "POST", headers, form);
+                var resp = Dict(Json.DeserializeObject(raw));
+                string newAccess = GetVal(resp, "access_token") as string;
+                if (string.IsNullOrEmpty(newAccess)) return null;
+
+                tokens["access_token"] = newAccess;
+                string newRefresh = GetVal(resp, "refresh_token") as string;
+                if (!string.IsNullOrEmpty(newRefresh)) tokens["refresh_token"] = newRefresh;
+                string newId = GetVal(resp, "id_token") as string;
+                if (!string.IsNullOrEmpty(newId)) tokens["id_token"] = newId;
+                root["tokens"] = tokens;
+                root["last_refresh"] = DateTime.UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ");
+
+                string tmp = authPath + ".tmp";
+                File.WriteAllText(tmp, Json.Serialize(root), new UTF8Encoding(false));
+                File.Copy(tmp, authPath, true);
+                File.Delete(tmp);
+                return newAccess;
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        static string CodexWindowLabel(double? sec, string fallback)
+        {
+            if (!sec.HasValue || sec.Value <= 0) return fallback;
+            if (sec.Value >= 86400 * 14) return "Aylık (30g)";
+            if (sec.Value >= 86400 * 2) return "Haftalık (7g)";
+            if (sec.Value >= 3600) return "Oturum (" + (int)Math.Round(sec.Value / 3600.0) + "s)";
+            return fallback;
+        }
+
+        static void FetchCodex(QuotaResult res)
+        {
+            try
+            {
+                string codexHome = Environment.GetEnvironmentVariable("CODEX_HOME");
+                string path = !string.IsNullOrWhiteSpace(codexHome)
+                    ? Path.Combine(codexHome, "auth.json")
+                    : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".codex", "auth.json");
+                if (!File.Exists(path)) { res.CodexError = "Oturum yok"; return; }
+
+                var root = Dict(Json.DeserializeObject(File.ReadAllText(path, Encoding.UTF8)));
+                var tokens = Dict(GetVal(root, "tokens"));
+                string token = GetVal(tokens, "access_token") as string;
+                string accountId = GetVal(tokens, "account_id") as string;
+                if (string.IsNullOrEmpty(token)) { res.CodexError = "Token eksik"; return; }
+
+                string raw = null;
+                for (int attempt = 0; attempt < 2; attempt++)
+                {
+                    var headers = new Dictionary<string, string>
+                    {
+                        { "Authorization", "Bearer " + token },
+                        { "Accept", "application/json" }
+                    };
+                    if (!string.IsNullOrEmpty(accountId))
+                        headers["ChatGPT-Account-Id"] = accountId;
+                    try
+                    {
+                        raw = HttpRequest("https://chatgpt.com/backend-api/wham/usage", "GET", headers, null);
+                        break;
+                    }
+                    catch (WebException wex)
+                    {
+                        var hr = wex.Response as HttpWebResponse;
+                        if (attempt == 0 && hr != null && (hr.StatusCode == HttpStatusCode.Unauthorized || hr.StatusCode == HttpStatusCode.Forbidden))
+                        {
+                            string fresh = RefreshCodexToken(path, root, tokens);
+                            if (!string.IsNullOrEmpty(fresh)) { token = fresh; continue; }
+                        }
+                        throw;
+                    }
+                }
+                if (string.IsNullOrEmpty(raw)) { res.CodexError = "Yanıt alınamadı"; return; }
+                var data = Dict(Json.DeserializeObject(raw));
+                string planType = GetVal(data, "plan_type") as string;
+                if (!string.IsNullOrEmpty(planType))
+                    res.CodexPlan = "Codex " + char.ToUpper(planType[0]) + planType.Substring(1);
+
+                var rl = Dict(GetVal(data, "rate_limit"));
+                var pw = Dict(GetVal(rl, "primary_window"));
+                var pwUsed = GetDouble(pw, "used_percent");
+                if (pwUsed.HasValue)
+                {
+                    res.CodexPrimaryLeft = Math.Max(0, Math.Min(100, (int)Math.Round(100.0 - pwUsed.Value)));
+                    res.CodexPrimaryLabel = CodexWindowLabel(GetDouble(pw, "limit_window_seconds"), "Oturum (5s)");
+                    var pwReset = GetDouble(pw, "reset_at");
+                    if (pwReset.HasValue) res.CodexPrimaryReset = FormatUnixReset((long)pwReset.Value);
+                }
+
+                var sw = Dict(GetVal(rl, "secondary_window"));
+                var swUsed = GetDouble(sw, "used_percent");
+                if (swUsed.HasValue)
+                {
+                    res.CodexSecondaryLeft = Math.Max(0, Math.Min(100, (int)Math.Round(100.0 - swUsed.Value)));
+                    res.CodexSecondaryLabel = CodexWindowLabel(GetDouble(sw, "limit_window_seconds"), "Haftalık (7g)");
+                    var swReset = GetDouble(sw, "reset_at");
+                    if (swReset.HasValue)
+                    {
+                        res.CodexSecondaryReset = FormatUnixReset((long)swReset.Value);
+                        res.CodexSecondaryResetAt = DateTimeOffset.FromUnixTimeSeconds((long)swReset.Value).UtcDateTime.ToString("o");
+                    }
+                }
+
+                // Fallback banked reset count from /wham/usage
+                var rlcUsage = Dict(GetVal(data, "rate_limit_reset_credits"));
+                var usageCount = GetDouble(rlcUsage, "available_count");
+                if (usageCount.HasValue && usageCount.Value >= 0)
+                    res.CodexResetCredits = (int)Math.Floor(usageCount.Value);
+
+                // Detailed banked reset credits + earliest expiry
+                try
+                {
+                    var rHeaders = new Dictionary<string, string>
+                    {
+                        { "Authorization", "Bearer " + token },
+                        { "Accept", "application/json" },
+                        { "OpenAI-Beta", "codex-1" },
+                        { "originator", "Codex Desktop" }
+                    };
+                    if (!string.IsNullOrEmpty(accountId))
+                        rHeaders["ChatGPT-Account-Id"] = accountId;
+                    string rcRaw = HttpRequest("https://chatgpt.com/backend-api/wham/rate-limit-reset-credits", "GET", rHeaders, null);
+                    var rcData = Dict(Json.DeserializeObject(rcRaw));
+                    var rcCount = GetDouble(rcData, "available_count");
+                    if (rcCount.HasValue && rcCount.Value >= 0)
+                        res.CodexResetCredits = (int)Math.Floor(rcCount.Value);
+
+                    var credits = GetVal(rcData, "credits") as IEnumerable;
+                    if (credits != null)
+                    {
+                        DateTimeOffset? earliest = null;
+                        foreach (var cObj in credits)
+                        {
+                            var c = Dict(cObj);
+                            string status = (GetVal(c, "status") as string ?? "available").ToLowerInvariant();
+                            if (status != "available") continue;
+                            string expStr = GetVal(c, "expires_at") as string;
+                            DateTimeOffset expDt;
+                            if (!string.IsNullOrEmpty(expStr) && DateTimeOffset.TryParse(expStr, out expDt))
+                            {
+                                if (!earliest.HasValue || expDt < earliest.Value) earliest = expDt;
+                            }
+                        }
+                        if (earliest.HasValue)
+                            res.CodexResetExpiry = FormatDiff(earliest.Value.ToLocalTime() - DateTimeOffset.Now);
+                    }
+                }
+                catch { }
+
+                res.CodexOk = res.CodexPrimaryLeft.HasValue || res.CodexSecondaryLeft.HasValue;
+                if (!res.CodexOk) res.CodexError = "Kota verisi yok";
+            }
+            catch
+            {
+                res.CodexError = "Bağlantı / oturum hatası";
+            }
+        }
+
+        public static void ClearBackoff()
+        {
+            _claudeBackoffUntil = DateTime.MinValue;
+        }
+
+        static string RefreshClaudeToken(string credPath, Dictionary<string, object> root, Dictionary<string, object> oauth)
+        {
+            string refreshToken = GetVal(oauth, "refreshToken") as string;
+            if (string.IsNullOrEmpty(refreshToken)) return null;
+
+            var payload = new Dictionary<string, object>
+            {
+                { "grant_type", "refresh_token" },
+                { "refresh_token", refreshToken },
+                { "client_id", ClaudeClientId }
+            };
+            string body = Json.Serialize(payload);
+            var headers = new Dictionary<string, string>
+            {
+                { "Content-Type", "application/json" },
+                { "Accept", "application/json" }
+            };
+
+            bool saw429 = false;
+            foreach (string url in new[] { ClaudeRefreshUrlPrimary, ClaudeRefreshUrlFallback })
+            {
+                try
+                {
+                    string raw = HttpRequest(url, "POST", headers, body);
+                    var resp = Dict(Json.DeserializeObject(raw));
+                    string newAccess = GetVal(resp, "access_token") as string;
+                    if (string.IsNullOrEmpty(newAccess)) continue;
+
+                    oauth["accessToken"] = newAccess;
+                    string newRefresh = GetVal(resp, "refresh_token") as string;
+                    if (!string.IsNullOrEmpty(newRefresh))
+                        oauth["refreshToken"] = newRefresh;
+
+                    var expiresIn = GetDouble(resp, "expires_in");
+                    double lifeSec = (expiresIn.HasValue && expiresIn.Value > 0) ? expiresIn.Value : 28800.0;
+                    long newExpiresAt = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() + (long)(lifeSec * 1000.0);
+                    oauth["expiresAt"] = newExpiresAt;
+                    root["claudeAiOauth"] = oauth;
+
+                    string tmp = credPath + ".tmp";
+                    File.WriteAllText(tmp, Json.Serialize(root), new UTF8Encoding(false));
+                    File.Copy(tmp, credPath, true);
+                    File.Delete(tmp);
+                    _claudeBackoffUntil = DateTime.MinValue;
+                    return newAccess;
+                }
+                catch (WebException wex)
+                {
+                    var hr = wex.Response as HttpWebResponse;
+                    if (hr != null && (int)hr.StatusCode == 429) saw429 = true;
+                }
+                catch { }
+            }
+            if (saw429) _claudeBackoffUntil = DateTime.UtcNow.AddSeconds(180);
+            return null;
+        }
+
+        static string RefreshGoogleToken(string refreshToken)
+        {
+            if (string.IsNullOrEmpty(refreshToken)) return null;
+            try
+            {
+                string form = "grant_type=refresh_token"
+                    + "&refresh_token=" + Uri.EscapeDataString(refreshToken)
+                    + "&client_id=" + Uri.EscapeDataString(GoogleClientId)
+                    + "&client_secret=" + Uri.EscapeDataString(GoogleClientSecret);
+                var headers = new Dictionary<string, string>
+                {
+                    { "Content-Type", "application/x-www-form-urlencoded" },
+                    { "Accept", "application/json" }
+                };
+                string raw = HttpRequest(GoogleTokenUrl, "POST", headers, form);
+                var resp = Dict(Json.DeserializeObject(raw));
+                string newAccess = GetVal(resp, "access_token") as string;
+                if (string.IsNullOrEmpty(newAccess)) return null;
+                var expiresIn = GetDouble(resp, "expires_in");
+                double lifeSec = (expiresIn.HasValue && expiresIn.Value > 0) ? expiresIn.Value : 3600.0;
+                _cachedGeminiToken = newAccess;
+                _cachedGeminiExpiry = DateTime.UtcNow.AddSeconds(Math.Max(60, lifeSec - 60));
+                return newAccess;
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        static void FetchClaude(QuotaResult res)
+        {
+            if (DateTime.UtcNow < _claudeBackoffUntil)
+            {
+                res.ClaudeError = "Hız sınırı (bekleniyor)";
+                return;
+            }
+            try
+            {
+                string path = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".claude", ".credentials.json");
+                if (!File.Exists(path)) { res.ClaudeError = "Oturum yok"; return; }
+                var root = Dict(Json.DeserializeObject(File.ReadAllText(path, Encoding.UTF8)));
+                var oauth = Dict(GetVal(root, "claudeAiOauth"));
+                string token = GetVal(oauth, "accessToken") as string;
+                if (string.IsNullOrEmpty(token)) { res.ClaudeError = "Token eksik"; return; }
+
+                string sub = GetVal(oauth, "subscriptionType") as string;
+                if (!string.IsNullOrEmpty(sub))
+                    res.ClaudePlan = "Claude " + char.ToUpper(sub[0]) + sub.Substring(1);
+
+                // Proactive refresh if expired or expiring within 5 minutes
+                var expMs = GetDouble(oauth, "expiresAt");
+                long nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+                if (expMs.HasValue && expMs.Value - nowMs <= 300000)
+                {
+                    string fresh = RefreshClaudeToken(path, root, oauth);
+                    if (!string.IsNullOrEmpty(fresh))
+                    {
+                        token = fresh;
+                    }
+                    else if (DateTime.UtcNow < _claudeBackoffUntil)
+                    {
+                        res.ClaudeError = "Hız sınırı (bekleniyor)";
+                        return;
+                    }
+                }
+
+                string raw = null;
+                for (int attempt = 0; attempt < 2; attempt++)
+                {
+                    try
+                    {
+                        var headers = new Dictionary<string, string>
+                        {
+                            { "Authorization", "Bearer " + token },
+                            { "anthropic-beta", "oauth-2025-04-20" },
+                            { "User-Agent", "claude-code/2.1.69" }
+                        };
+                        raw = HttpRequest("https://api.anthropic.com/api/oauth/usage?cedar_ember=1&skip_spend=1", "GET", headers, null);
+                        break;
+                    }
+                    catch (WebException wex)
+                    {
+                        var hr = wex.Response as HttpWebResponse;
+                        if (hr != null && (int)hr.StatusCode == 429)
+                        {
+                            int waitSec = 180;
+                            string ra = hr.Headers["Retry-After"];
+                            int parsed;
+                            if (!string.IsNullOrEmpty(ra) && int.TryParse(ra, out parsed) && parsed > 0)
+                                waitSec = Math.Max(60, Math.Min(600, parsed));
+                            _claudeBackoffUntil = DateTime.UtcNow.AddSeconds(waitSec);
+                            res.ClaudeError = "Hız sınırı (bekleniyor)";
+                            return;
+                        }
+                        if (attempt == 0 && hr != null && (hr.StatusCode == HttpStatusCode.Unauthorized || hr.StatusCode == HttpStatusCode.Forbidden))
+                        {
+                            string fresh = RefreshClaudeToken(path, root, oauth);
+                            if (!string.IsNullOrEmpty(fresh)) { token = fresh; continue; }
+                        }
+                        throw;
+                    }
+                }
+                if (string.IsNullOrEmpty(raw)) { res.ClaudeError = "Yanıt alınamadı"; return; }
+                var data = Dict(Json.DeserializeObject(raw));
+
+                var fh = Dict(GetVal(data, "five_hour"));
+                var fhUtil = GetDouble(fh, "utilization");
+                if (fhUtil.HasValue)
+                {
+                    res.ClaudeSessionLeft = Math.Max(0, Math.Min(100, (int)Math.Round(100.0 - fhUtil.Value)));
+                    res.ClaudeSessionReset = FormatReset(GetVal(fh, "resets_at") as string);
+                }
+
+                var sd = Dict(GetVal(data, "seven_day"));
+                var sdUtil = GetDouble(sd, "utilization");
+                if (sdUtil.HasValue)
+                {
+                    res.ClaudeWeeklyLeft = Math.Max(0, Math.Min(100, (int)Math.Round(100.0 - sdUtil.Value)));
+                    string rstIso = GetVal(sd, "resets_at") as string;
+                    res.ClaudeWeeklyReset = FormatReset(rstIso);
+                    res.ClaudeWeeklyResetAt = rstIso ?? "";
+                }
+
+                // Claude banked reset credits (cedar_ember.grants)
+                var ce = Dict(GetVal(data, "cedar_ember"));
+                if (ce != null)
+                {
+                    var grants = GetVal(ce, "grants") as IEnumerable;
+                    int count = 0;
+                    DateTimeOffset? earliest = null;
+                    if (grants != null)
+                    {
+                        foreach (var gObj in grants)
+                        {
+                            var g = Dict(gObj);
+                            if (g == null) continue;
+                            string status = (GetVal(g, "status") as string ?? "available").ToLowerInvariant();
+                            if (status == "consumed" || status == "used" || status == "expired") continue;
+                            var rem = GetDouble(g, "remaining");
+                            if (rem.HasValue && rem.Value <= 0) continue;
+                            count += rem.HasValue ? (int)Math.Floor(rem.Value) : 1;
+                            string expStr = (GetVal(g, "ends_at") as string) ?? (GetVal(g, "expires_at") as string);
+                            DateTimeOffset expDt;
+                            if (!string.IsNullOrEmpty(expStr) && DateTimeOffset.TryParse(expStr, out expDt))
+                            {
+                                if (!earliest.HasValue || expDt < earliest.Value) earliest = expDt;
+                            }
+                        }
+                    }
+                    res.ClaudeResetCredits = count;
+                    if (earliest.HasValue)
+                        res.ClaudeResetExpiry = FormatDiff(earliest.Value.ToLocalTime() - DateTimeOffset.Now);
+                }
+
+                res.ClaudeOk = true;
+            }
+            catch
+            {
+                res.ClaudeError = "Bağlantı / oturum hatası";
+            }
+        }
+
+        static string FindAgyExe()
+        {
+            string localApp = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+            string wingetLink = Path.Combine(localApp, "Microsoft", "WinGet", "Links", "agy.exe");
+            if (File.Exists(wingetLink)) return wingetLink;
+            string wgPkgs = Path.Combine(localApp, "Microsoft", "WinGet", "Packages");
+            if (Directory.Exists(wgPkgs))
+            {
+                try
+                {
+                    foreach (string dir in Directory.GetDirectories(wgPkgs, "Google.AntigravityCLI*"))
+                    {
+                        string p = Path.Combine(dir, "agy.exe");
+                        if (File.Exists(p)) return p;
+                    }
+                }
+                catch { }
+            }
+            string pathEnv = Environment.GetEnvironmentVariable("PATH") ?? "";
+            foreach (string dir in pathEnv.Split(';'))
+            {
+                if (string.IsNullOrWhiteSpace(dir)) continue;
+                try
+                {
+                    string p = Path.Combine(dir.Trim(), "agy.exe");
+                    if (File.Exists(p)) return p;
+                }
+                catch { }
+            }
+            return null;
+        }
+
+        static bool TryFetchGeminiViaAgy(QuotaResult res)
+        {
+            try
+            {
+                string agy = FindAgyExe();
+                if (string.IsNullOrEmpty(agy)) return false;
+                var psi = new ProcessStartInfo
+                {
+                    FileName = agy,
+                    Arguments = "usage",
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                    UseShellExecute = false,
+                    CreateNoWindow = true,
+                    StandardOutputEncoding = Encoding.UTF8
+                };
+                using (var proc = Process.Start(psi))
+                {
+                    string outText = proc.StandardOutput.ReadToEnd();
+                    if (!proc.WaitForExit(10000)) { try { proc.Kill(); } catch { } return false; }
+                    if (proc.ExitCode != 0 || string.IsNullOrWhiteSpace(outText)) return false;
+                    foreach (string line in outText.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries))
+                    {
+                        var pctMatch = Regex.Match(line, @"(\d{1,3})\s*%");
+                        if (!pctMatch.Success) continue;
+                        int pct;
+                        if (!int.TryParse(pctMatch.Groups[1].Value, out pct)) continue;
+                        pct = Math.Max(0, Math.Min(100, pct));
+
+                        string rst = "—";
+                        var dtMatch = Regex.Match(line, @"\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}:\d{2}Z|\s+\d{2}:\d{2}\s*[+-]\d{2}(?::?\d{2})?)");
+                        if (dtMatch.Success) rst = FormatReset(dtMatch.Value);
+
+                        bool isGemini = line.IndexOf("Gemini", StringComparison.OrdinalIgnoreCase) >= 0;
+                        bool isClaude = line.IndexOf("Claude", StringComparison.OrdinalIgnoreCase) >= 0;
+                        bool is5h = line.IndexOf("Five Hour", StringComparison.OrdinalIgnoreCase) >= 0;
+                        bool is7d = line.IndexOf("Weekly", StringComparison.OrdinalIgnoreCase) >= 0;
+
+                        if (isGemini)
+                        {
+                            if (is5h) { res.GeminiSessionLeft = pct; res.GeminiSessionReset = rst; }
+                            else if (is7d) { res.GeminiWeeklyLeft = pct; res.GeminiWeeklyReset = rst; if (dtMatch.Success) res.GeminiWeeklyResetAt = dtMatch.Value; }
+                        }
+                        else if (isClaude)
+                        {
+                            if (is5h) { res.AgSessionLeft = pct; res.AgSessionReset = rst; }
+                            else if (is7d) { res.AgWeeklyLeft = pct; res.AgWeeklyReset = rst; }
+                        }
+                    }
+                    res.GeminiOk = res.GeminiSessionLeft.HasValue || res.GeminiWeeklyLeft.HasValue;
+                    if (res.GeminiOk) LastGeminiOk = true;
+                    return res.GeminiOk;
+                }
+            }
+            catch { return false; }
+        }
+
+        static void FetchGemini(QuotaResult res)
+        {
+            try
+            {
+                byte[] bytes = WinCred.Read("gemini:antigravity");
+                if (bytes == null || bytes.Length == 0)
+                {
+                    if (!TryFetchGeminiViaAgy(res)) res.GeminiError = "Antigravity oturumu yok";
+                    return;
+                }
+
+                string raw = Encoding.UTF8.GetString(bytes).Trim('\0');
+                if (!raw.StartsWith("go-keyring") && !raw.StartsWith("{"))
+                    raw = Encoding.Unicode.GetString(bytes).Trim('\0');
+                if (raw.StartsWith("go-keyring-base64:"))
+                    raw = Encoding.UTF8.GetString(Convert.FromBase64String(raw.Substring(18)));
+
+                var obj = Dict(Json.DeserializeObject(raw));
+                var tokObj = Dict(GetVal(obj, "token"));
+                string token = (GetVal(tokObj, "access_token") as string) ?? (GetVal(obj, "access_token") as string);
+                string refreshTok = (GetVal(tokObj, "refresh_token") as string) ?? (GetVal(obj, "refresh_token") as string);
+
+                // Use cached refreshed token if still valid
+                if (!string.IsNullOrEmpty(_cachedGeminiToken) && DateTime.UtcNow < _cachedGeminiExpiry)
+                {
+                    token = _cachedGeminiToken;
+                }
+                else
+                {
+                    string expStr = (GetVal(tokObj, "expiry") as string) ?? (GetVal(obj, "expiry") as string);
+                    DateTimeOffset expDt;
+                    if (!string.IsNullOrEmpty(expStr) && DateTimeOffset.TryParse(expStr, out expDt) && expDt.UtcDateTime <= DateTime.UtcNow.AddMinutes(1))
+                    {
+                        string fresh = RefreshGoogleToken(refreshTok);
+                        if (!string.IsNullOrEmpty(fresh)) token = fresh;
+                    }
+                }
+
+                if (string.IsNullOrEmpty(token))
+                {
+                    token = RefreshGoogleToken(refreshTok);
+                    if (string.IsNullOrEmpty(token)) { res.GeminiError = "Token okunamadı"; return; }
+                }
+
+                string baseHost = "https://daily-cloudcode-pa.googleapis.com";
+                Dictionary<string, string> headers = null;
+                string loadRaw = null;
+                for (int attempt = 0; attempt < 2; attempt++)
+                {
+                    headers = new Dictionary<string, string>
+                    {
+                        { "Authorization", "Bearer " + token },
+                        { "Content-Type", "application/json" },
+                        { "User-Agent", "antigravity/acp/2.0.0" }
+                    };
+                    try
+                    {
+                        loadRaw = HttpRequest(
+                            baseHost + "/v1internal:loadCodeAssist",
+                            "POST",
+                            headers,
+                            "{\"metadata\":{\"ideType\":\"ANTIGRAVITY\",\"platform\":\"WINDOWS_AMD64\",\"pluginType\":\"GEMINI\"}}"
+                        );
+                        break;
+                    }
+                    catch (WebException wex)
+                    {
+                        var hr = wex.Response as HttpWebResponse;
+                        if (attempt == 0 && hr != null && (hr.StatusCode == HttpStatusCode.Unauthorized || hr.StatusCode == HttpStatusCode.Forbidden))
+                        {
+                            string fresh = RefreshGoogleToken(refreshTok);
+                            if (!string.IsNullOrEmpty(fresh)) { token = fresh; continue; }
+                        }
+                        throw;
+                    }
+                }
+                var load = Dict(Json.DeserializeObject(loadRaw));
+                string proj = GetVal(load, "cloudaicompanionProject") as string;
+                var paid = Dict(GetVal(load, "paidTier"));
+                string tierName = GetVal(paid, "name") as string;
+                if (!string.IsNullOrEmpty(tierName))
+                    res.GeminiPlan = tierName.Replace("Google AI ", "Gemini ");
+
+                string reqBody = string.IsNullOrEmpty(proj) ? "{}" : "{\"project\":\"" + proj + "\"}";
+
+                // 1. Quota summary (buckets: gemini-5h, 3p-weekly, etc.)
+                try
+                {
+                    string sumRaw = HttpRequest(baseHost + "/v1internal:retrieveUserQuotaSummary", "POST", headers, reqBody);
+                    var sum = Dict(Json.DeserializeObject(sumRaw));
+                    var groups = GetVal(sum, "groups") as IEnumerable;
+                    if (groups != null)
+                    {
+                        foreach (var g in groups)
+                        {
+                            var buckets = GetVal(Dict(g), "buckets") as IEnumerable;
+                            if (buckets == null) continue;
+                            foreach (var bObj in buckets)
+                            {
+                                var b = Dict(bObj);
+                                string bid = GetVal(b, "bucketId") as string;
+                                var rem = GetDouble(b, "remainingFraction");
+                                if (!rem.HasValue) continue;
+                                int pct = Math.Max(0, Math.Min(100, (int)Math.Round(rem.Value * 100.0)));
+                                string rst = FormatReset(GetVal(b, "resetTime") as string);
+                                if (bid == "gemini-5h") { res.GeminiSessionLeft = pct; res.GeminiSessionReset = rst; }
+                                else if (bid == "gemini-weekly") { res.GeminiWeeklyLeft = pct; res.GeminiWeeklyReset = rst; res.GeminiWeeklyResetAt = (GetVal(b, "resetTime") as string) ?? ""; }
+                                else if (bid == "3p-5h") { res.AgSessionLeft = pct; res.AgSessionReset = rst; }
+                                else if (bid == "3p-weekly") { res.AgWeeklyLeft = pct; res.AgWeeklyReset = rst; }
+                            }
+                        }
+                    }
+                }
+                catch { }
+
+                // 2. Live model-level Gemini quota from retrieveUserQuota
+                if (!res.GeminiSessionLeft.HasValue)
+                {
+                    try
+                    {
+                        string qRaw = HttpRequest(baseHost + "/v1internal:retrieveUserQuota", "POST", headers, reqBody);
+                        var qRoot = Dict(Json.DeserializeObject(qRaw));
+                        var buckets = GetVal(qRoot, "buckets") as IEnumerable;
+                        if (buckets != null)
+                        {
+                            double? minRem = null;
+                            string minReset = null;
+                            foreach (var bObj in buckets)
+                            {
+                                var b = Dict(bObj);
+                                string mid = (GetVal(b, "modelId") as string ?? "").ToLowerInvariant();
+                                if (!mid.Contains("gemini")) continue;
+                                var rem = GetDouble(b, "remainingFraction");
+                                if (!rem.HasValue) continue;
+                                if (!minRem.HasValue || rem.Value < minRem.Value)
+                                {
+                                    minRem = rem.Value;
+                                    minReset = GetVal(b, "resetTime") as string;
+                                }
+                            }
+                            if (minRem.HasValue)
+                            {
+                                res.GeminiSessionLeft = Math.Max(0, Math.Min(100, (int)Math.Round(minRem.Value * 100.0)));
+                                res.GeminiSessionReset = FormatReset(minReset);
+                            }
+                        }
+                    }
+                    catch { }
+                }
+
+                res.GeminiOk = res.GeminiSessionLeft.HasValue || res.AgWeeklyLeft.HasValue;
+                if (!res.GeminiOk) res.GeminiError = "Veri alınamadı";
+            }
+            catch
+            {
+                if (!TryFetchGeminiViaAgy(res))
+                    res.GeminiError = "Antigravity oturumu yenilenmeli";
+            }
+        }
+    }
+
+    class PopupForm : Form
+    {
+        QuotaResult _data = new QuotaResult();
+        bool _loading = true;
+        bool _agExpanded = false;
+        Action _onRefresh;
+        Action _onOpenSetup;
+        Rectangle _refreshRect;
+        Rectangle _setupRect;
+        Rectangle _agToggleRect;
+
+        public PopupForm(Action onRefresh, Action onOpenSetup)
+        {
+            _onRefresh = onRefresh;
+            _onOpenSetup = onOpenSetup;
+            FormBorderStyle = FormBorderStyle.None;
+            ShowInTaskbar = false;
+            TopMost = true;
+            StartPosition = FormStartPosition.Manual;
+            Size = new Size(304, 382);
+            BackColor = Color.FromArgb(20, 23, 31);
+            DoubleBuffered = true;
+
+            Deactivate += (s, e) => Hide();
+            MouseClick += (s, e) =>
+            {
+                if (_refreshRect.Contains(e.Location) && _onRefresh != null)
+                {
+                    _onRefresh();
+                }
+                else if (_setupRect.Contains(e.Location) && _onOpenSetup != null)
+                {
+                    Hide();
+                    _onOpenSetup();
+                }
+                else if (_agToggleRect.Contains(e.Location))
+                {
+                    _agExpanded = !_agExpanded;
+                    UpdateHeightAndReposition();
+                    Invalidate();
+                }
+            };
+            MouseMove += (s, e) =>
+            {
+                Cursor = (_refreshRect.Contains(e.Location) || _setupRect.Contains(e.Location) || _agToggleRect.Contains(e.Location))
+                    ? Cursors.Hand : Cursors.Default;
+            };
+        }
+
+        public void UpdateHeightAndReposition()
+        {
+            int cardsH = 0;
+            int count = 0;
+            if (ProviderPrefs.EnableClaude) { cardsH += 120; count++; }
+            if (ProviderPrefs.EnableGemini) { cardsH += (_agExpanded ? 168 : 98); count++; }
+            if (ProviderPrefs.EnableCodex)  { cardsH += 120; count++; }
+            if (count == 0) cardsH = 60;
+            else cardsH += (count - 1) * 8;
+            int targetH = 40 + cardsH + 30;
+            if (Height != targetH)
+            {
+                Height = targetH;
+                if (Visible)
+                {
+                    var wa = Screen.PrimaryScreen.WorkingArea;
+                    int x = Math.Max(wa.Left + 8, Math.Min(Left, wa.Right - Width - 8));
+                    Location = new Point(x, wa.Bottom - Height - 10);
+                }
+                else
+                {
+                    PositionBottomRight();
+                }
+            }
+            Invalidate();
+        }
+
+        public void SetData(QuotaResult data, bool loading)
+        {
+            if (data != null) _data = data;
+            _loading = loading;
+            Invalidate();
+        }
+
+        public void PositionBottomRight()
+        {
+            var wa = Screen.PrimaryScreen.WorkingArea;
+            Location = new Point(wa.Right - Width - 12, wa.Bottom - Height - 12);
+        }
+
+        public void PositionAbovePoint(int anchorX)
+        {
+            var wa = Screen.PrimaryScreen.WorkingArea;
+            int x = Math.Max(wa.Left + 8, Math.Min(anchorX, wa.Right - Width - 8));
+            Location = new Point(x, wa.Bottom - Height - 10);
+        }
+
+        static Color BarColor(int pct, Color defaultColor)
+        {
+            if (pct < 20) return Color.FromArgb(239, 68, 68);
+            if (pct < 50) return Color.FromArgb(245, 158, 11);
+            return defaultColor;
+        }
+
+        static void FillRounded(Graphics g, Brush brush, Rectangle r, int radius)
+        {
+            if (r.Width <= 0 || r.Height <= 0) return;
+            int d = Math.Min(radius * 2, Math.Min(r.Width, r.Height));
+            using (var path = new GraphicsPath())
+            {
+                path.AddArc(r.X, r.Y, d, d, 180, 90);
+                path.AddArc(r.Right - d, r.Y, d, d, 270, 90);
+                path.AddArc(r.Right - d, r.Bottom - d, d, d, 0, 90);
+                path.AddArc(r.X, r.Bottom - d, d, d, 90, 90);
+                path.CloseFigure();
+                g.FillPath(brush, path);
+            }
+        }
+
+        static void DrawRounded(Graphics g, Pen pen, Rectangle r, int radius)
+        {
+            int d = radius * 2;
+            using (var path = new GraphicsPath())
+            {
+                path.AddArc(r.X, r.Y, d, d, 180, 90);
+                path.AddArc(r.Right - d, r.Y, d, d, 270, 90);
+                path.AddArc(r.Right - d, r.Bottom - d, d, d, 0, 90);
+                path.AddArc(r.X, r.Bottom - d, d, d, 90, 90);
+                path.CloseFigure();
+                g.DrawPath(pen, path);
+            }
+        }
+
+        void DrawRow(Graphics g, int x, int y, int w, string label, int? pct, string reset, Color defColor)
+        {
+            using (var fLabel = new Font("Segoe UI", 8.5f))
+            using (var fVal = new Font("Segoe UI Semibold", 8.5f))
+            using (var bMuted = new SolidBrush(Color.FromArgb(203, 213, 225)))
+            using (var bVal = new SolidBrush(Color.FromArgb(248, 250, 252)))
+            using (var bTrack = new SolidBrush(Color.FromArgb(42, 48, 64)))
+            {
+                g.DrawString(label, fLabel, bMuted, x, y);
+                string valStr = pct.HasValue ? ("%" + pct.Value + "  ·  " + reset) : "—";
+                var sz = g.MeasureString(valStr, fVal);
+                g.DrawString(valStr, fVal, bVal, x + w - sz.Width, y);
+
+                var track = new Rectangle(x, y + 18, w, 6);
+                FillRounded(g, bTrack, track, 3);
+                if (pct.HasValue)
+                {
+                    int fw = Math.Max(4, (int)Math.Round(w * (pct.Value / 100.0)));
+                    using (var bFill = new SolidBrush(BarColor(pct.Value, defColor)))
+                        FillRounded(g, bFill, new Rectangle(x, y + 18, fw, 6), 3);
+                }
+            }
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            var g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
+
+            // Outer border
+            using (var pen = new Pen(Color.FromArgb(46, 52, 68), 1))
+                g.DrawRectangle(pen, 0, 0, Width - 1, Height - 1);
+
+            // Header
+            using (var bDot = new SolidBrush(Color.FromArgb(56, 189, 248)))
+                g.FillEllipse(bDot, 14, 15, 8, 8);
+            using (var fHead = new Font("Segoe UI Semibold", 10f))
+            using (var bWhite = new SolidBrush(Color.FromArgb(241, 245, 249)))
+                g.DrawString("AI Quota", fHead, bWhite, 28, 10);
+
+            // Settings & Refresh buttons
+            _setupRect = new Rectangle(Width - 138, 9, 60, 22);
+            _refreshRect = new Rectangle(Width - 72, 9, 58, 22);
+            using (var bBtn = new SolidBrush(Color.FromArgb(30, 35, 48)))
+            using (var fBtn = new Font("Segoe UI", 8f))
+            using (var bTxt = new SolidBrush(Color.FromArgb(148, 163, 184)))
+            {
+                FillRounded(g, bBtn, _setupRect, 5);
+                g.DrawString("⚙ Ayarlar", fBtn, bTxt, _setupRect.X + 6, _setupRect.Y + 3);
+                FillRounded(g, bBtn, _refreshRect, 5);
+                g.DrawString(_loading ? "..." : "↻ Yenile", fBtn, bTxt, _refreshRect.X + 7, _refreshRect.Y + 3);
+            }
+
+            int curY = 40;
+            _agToggleRect = Rectangle.Empty;
+
+            if (ProviderPrefs.EnabledCount() == 0)
+            {
+                using (var fEmpty = new Font("Segoe UI", 9f))
+                using (var bDim = new SolidBrush(Color.FromArgb(148, 163, 184)))
+                    g.DrawString("Sağlayıcı seçilmedi — 'Ayarlar'dan seçin.", fEmpty, bDim, 14, curY + 14);
+            }
+
+            // Card 1: Claude
+            if (ProviderPrefs.EnableClaude)
+            {
+                var claudeRect = new Rectangle(12, curY, Width - 24, 120);
+                DrawCard(g, claudeRect.X, claudeRect.Y, claudeRect.Width, claudeRect.Height,
+                    _data.ClaudePlan,
+                    _loading ? "Yükleniyor..." : (_data.ClaudeOk ? "Aktif" : _data.ClaudeError),
+                    _data.ClaudeOk,
+                    "Oturum (5s)", _data.ClaudeSessionLeft, _data.ClaudeSessionReset, Color.FromArgb(217, 119, 87),
+                    "Haftalık (7g)", _data.ClaudeWeeklyLeft, _data.ClaudeWeeklyReset, Color.FromArgb(217, 119, 87));
+
+                // Banked reset credits row (cedar_ember)
+                using (var pDiv = new Pen(Color.FromArgb(46, 52, 68), 1))
+                    g.DrawLine(pDiv, claudeRect.X + 11, claudeRect.Y + 93, claudeRect.Right - 11, claudeRect.Y + 93);
+                using (var fLabel = new Font("Segoe UI", 8.2f))
+                using (var fVal = new Font("Segoe UI Semibold", 8.2f))
+                using (var bMuted = new SolidBrush(Color.FromArgb(148, 163, 184)))
+                {
+                    int rc = _data.ClaudeResetCredits ?? 0;
+                    bool hasRc = rc > 0;
+                    string rcText = hasRc
+                        ? (rc + " adet" + (_data.ClaudeResetExpiry != "—" ? " · " + _data.ClaudeResetExpiry : ""))
+                        : (_data.ClaudeResetCredits.HasValue ? "0 adet" : "—");
+                    using (var bRc = new SolidBrush(hasRc ? Color.FromArgb(217, 119, 87) : Color.FromArgb(100, 116, 139)))
+                    {
+                        g.DrawString("Banked Reset", fLabel, bMuted, claudeRect.X + 11, claudeRect.Y + 98);
+                        var sz = g.MeasureString(rcText, fVal);
+                        g.DrawString(rcText, fVal, bRc, claudeRect.Right - sz.Width - 11, claudeRect.Y + 98);
+                    }
+                }
+                curY += 128;
+            }
+
+            // Card 2: Gemini (with expandable AG Claude section)
+            if (ProviderPrefs.EnableGemini)
+            {
+                int gemCardH = _agExpanded ? 168 : 98;
+                var gemRect = new Rectangle(12, curY, Width - 24, gemCardH);
+                using (var bBg = new SolidBrush(Color.FromArgb(27, 31, 43)))
+                using (var pBd = new Pen(Color.FromArgb(40, 46, 61), 1))
+                {
+                    FillRounded(g, bBg, gemRect, 10);
+                    DrawRounded(g, pBd, gemRect, 10);
+                }
+                string gemStat = _loading ? "Yükleniyor..." : (_data.GeminiOk ? "Aktif" : _data.GeminiError);
+                using (var fTitle = new Font("Segoe UI Semibold", 9.2f))
+                using (var fStat = new Font("Segoe UI", 8f))
+                using (var bWhite = new SolidBrush(Color.FromArgb(248, 250, 252)))
+                using (var bStat = new SolidBrush(_data.GeminiOk ? Color.FromArgb(34, 197, 94) : Color.FromArgb(245, 158, 11)))
+                {
+                    g.DrawString(_data.GeminiPlan, fTitle, bWhite, gemRect.X + 11, gemRect.Y + 8);
+                    var sz = g.MeasureString(gemStat, fStat);
+                    g.DrawString(gemStat, fStat, bStat, gemRect.Right - sz.Width - 34, gemRect.Y + 9);
+                }
+
+                // Small expand/collapse arrow in top-right corner of Gemini card
+                _agToggleRect = new Rectangle(gemRect.Right - 28, gemRect.Y + 5, 22, 20);
+                using (var bArrowBg = new SolidBrush(Color.FromArgb(36, 42, 58)))
+                using (var fArrow = new Font("Segoe UI", 8.5f))
+                using (var bArrow = new SolidBrush(Color.FromArgb(148, 163, 184)))
+                {
+                    FillRounded(g, bArrowBg, _agToggleRect, 4);
+                    g.DrawString(_agExpanded ? "▾" : "▸", fArrow, bArrow, _agToggleRect.X + 6, _agToggleRect.Y + 1);
+                }
+
+                DrawRow(g, gemRect.X + 11, gemRect.Y + 32, gemRect.Width - 22,
+                    "Oturum (5s)", _data.GeminiSessionLeft, _data.GeminiSessionReset, Color.FromArgb(59, 130, 246));
+
+                if (_data.GeminiWeeklyLeft.HasValue)
+                {
+                    DrawRow(g, gemRect.X + 11, gemRect.Y + 63, gemRect.Width - 22,
+                        "Haftalık (7g)", _data.GeminiWeeklyLeft, _data.GeminiWeeklyReset, Color.FromArgb(59, 130, 246));
+                }
+                else
+                {
+                    using (var fLabel = new Font("Segoe UI", 8.5f))
+                    using (var bMuted = new SolidBrush(Color.FromArgb(148, 163, 184)))
+                    using (var bDim = new SolidBrush(Color.FromArgb(100, 116, 139)))
+                    {
+                        g.DrawString("Haftalık (7g)", fLabel, bMuted, gemRect.X + 11, gemRect.Y + 65);
+                        string info = "API bildirmiyor";
+                        var sz = g.MeasureString(info, fLabel);
+                        g.DrawString(info, fLabel, bDim, gemRect.Right - sz.Width - 11, gemRect.Y + 65);
+                    }
+                }
+
+                if (_agExpanded)
+                {
+                    using (var pDiv = new Pen(Color.FromArgb(46, 52, 68), 1))
+                        g.DrawLine(pDiv, gemRect.X + 11, gemRect.Y + 95, gemRect.Right - 11, gemRect.Y + 95);
+
+                    DrawRow(g, gemRect.X + 11, gemRect.Y + 103, gemRect.Width - 22,
+                        "AG Claude (5s)", _data.AgSessionLeft, _data.AgSessionReset, Color.FromArgb(96, 165, 250));
+                    DrawRow(g, gemRect.X + 11, gemRect.Y + 134, gemRect.Width - 22,
+                        "AG Claude (7g)", _data.AgWeeklyLeft, _data.AgWeeklyReset, Color.FromArgb(96, 165, 250));
+                }
+                curY += gemCardH + 8;
+            }
+
+            // Card 3: Codex
+            if (ProviderPrefs.EnableCodex)
+            {
+                var codexRect = new Rectangle(12, curY, Width - 24, 120);
+                using (var bBg = new SolidBrush(Color.FromArgb(27, 31, 43)))
+                using (var pBd = new Pen(Color.FromArgb(40, 46, 61), 1))
+                {
+                    FillRounded(g, bBg, codexRect, 10);
+                    DrawRounded(g, pBd, codexRect, 10);
+                }
+                string codexStat = _loading ? "Yükleniyor..." : (_data.CodexOk ? "Aktif" : _data.CodexError);
+                using (var fTitle = new Font("Segoe UI Semibold", 9.2f))
+                using (var fStat = new Font("Segoe UI", 8f))
+                using (var bWhite = new SolidBrush(Color.FromArgb(248, 250, 252)))
+                using (var bStat = new SolidBrush(_data.CodexOk ? Color.FromArgb(34, 197, 94) : Color.FromArgb(245, 158, 11)))
+                {
+                    g.DrawString(_data.CodexPlan, fTitle, bWhite, codexRect.X + 11, codexRect.Y + 8);
+                    var sz = g.MeasureString(codexStat, fStat);
+                    g.DrawString(codexStat, fStat, bStat, codexRect.Right - sz.Width - 11, codexRect.Y + 9);
+                }
+                DrawRow(g, codexRect.X + 11, codexRect.Y + 32, codexRect.Width - 22,
+                    _data.CodexPrimaryLabel, _data.CodexPrimaryLeft, _data.CodexPrimaryReset, Color.FromArgb(16, 163, 127));
+                if (_data.CodexSecondaryLeft.HasValue)
+                {
+                    DrawRow(g, codexRect.X + 11, codexRect.Y + 63, codexRect.Width - 22,
+                        _data.CodexSecondaryLabel, _data.CodexSecondaryLeft, _data.CodexSecondaryReset, Color.FromArgb(16, 163, 127));
+                }
+                else
+                {
+                    using (var fLabel = new Font("Segoe UI", 8.5f))
+                    using (var bMuted = new SolidBrush(Color.FromArgb(148, 163, 184)))
+                    using (var bDim = new SolidBrush(Color.FromArgb(100, 116, 139)))
+                    {
+                        g.DrawString("İkincil (7g)", fLabel, bMuted, codexRect.X + 11, codexRect.Y + 65);
+                        string info = "Plan dahilinde yok";
+                        var sz = g.MeasureString(info, fLabel);
+                        g.DrawString(info, fLabel, bDim, codexRect.Right - sz.Width - 11, codexRect.Y + 65);
+                    }
+                }
+
+                // Banked reset credits row
+                using (var pDiv = new Pen(Color.FromArgb(46, 52, 68), 1))
+                    g.DrawLine(pDiv, codexRect.X + 11, codexRect.Y + 93, codexRect.Right - 11, codexRect.Y + 93);
+                using (var fLabel = new Font("Segoe UI", 8.2f))
+                using (var fVal = new Font("Segoe UI Semibold", 8.2f))
+                using (var bMuted = new SolidBrush(Color.FromArgb(148, 163, 184)))
+                {
+                    int rc = _data.CodexResetCredits ?? 0;
+                    bool hasRc = rc > 0;
+                    string rcText = hasRc
+                        ? (rc + " adet" + (_data.CodexResetExpiry != "—" ? " · " + _data.CodexResetExpiry : ""))
+                        : (_data.CodexResetCredits.HasValue ? "0 adet" : "—");
+                    using (var bRc = new SolidBrush(hasRc ? Color.FromArgb(16, 185, 129) : Color.FromArgb(100, 116, 139)))
+                    {
+                        g.DrawString("Banked Reset", fLabel, bMuted, codexRect.X + 11, codexRect.Y + 98);
+                        var sz = g.MeasureString(rcText, fVal);
+                        g.DrawString(rcText, fVal, bRc, codexRect.Right - sz.Width - 11, codexRect.Y + 98);
+                    }
+                }
+            }
+
+            // Footer
+            using (var fFoot = new Font("Segoe UI", 7.8f))
+            using (var bFoot = new SolidBrush(Color.FromArgb(100, 116, 139)))
+            {
+                g.DrawString("Son güncelleme: " + _data.UpdatedAt.ToString("HH:mm:ss"), fFoot, bFoot, 14, Height - 22);
+                string right = ProviderPrefs.RefreshMinutes + " dk otomatik";
+                var sz = g.MeasureString(right, fFoot);
+                g.DrawString(right, fFoot, bFoot, Width - sz.Width - 14, Height - 22);
+            }
+        }
+
+        void DrawCard(Graphics g, int x, int y, int w, int h, string title, string status, bool ok,
+            string l1, int? p1, string r1, Color c1,
+            string l2, int? p2, string r2, Color c2)
+        {
+            var rect = new Rectangle(x, y, w, h);
+            using (var bBg = new SolidBrush(Color.FromArgb(27, 31, 43)))
+            using (var pBd = new Pen(Color.FromArgb(40, 46, 61), 1))
+            {
+                FillRounded(g, bBg, rect, 10);
+                DrawRounded(g, pBd, rect, 10);
+            }
+            using (var fTitle = new Font("Segoe UI Semibold", 9.2f))
+            using (var fStat = new Font("Segoe UI", 8f))
+            using (var bWhite = new SolidBrush(Color.FromArgb(248, 250, 252)))
+            using (var bStat = new SolidBrush(ok ? Color.FromArgb(34, 197, 94) : Color.FromArgb(245, 158, 11)))
+            {
+                g.DrawString(title, fTitle, bWhite, x + 11, y + 8);
+                var sz = g.MeasureString(status, fStat);
+                g.DrawString(status, fStat, bStat, x + w - sz.Width - 11, y + 9);
+            }
+            DrawRow(g, x + 11, y + 32, w - 22, l1, p1, r1, c1);
+            DrawRow(g, x + 11, y + 63, w - 22, l2, p2, r2, c2);
+        }
+    }
+
+    class TaskbarPillForm : Form
+    {
+        QuotaResult _data = new QuotaResult();
+        Action<int> _onClick;
+        bool _dragging;
+        Point _dragStart;
+        int _startLeft;
+        bool _moved;
+        System.Windows.Forms.Timer _zTimer;
+        bool _userHidden;
+
+        public TaskbarPillForm(Action<int> onClick, ContextMenuStrip menu)
+        {
+            _onClick = onClick;
+            FormBorderStyle = FormBorderStyle.None;
+            ShowInTaskbar = false;
+            TopMost = true;
+            StartPosition = FormStartPosition.Manual;
+            Size = new Size(316, 34);
+            BackColor = Color.FromArgb(24, 27, 36);
+            DoubleBuffered = true;
+            ContextMenuStrip = menu;
+            Cursor = Cursors.Hand;
+
+            PositionOnTaskbar(LoadSavedX());
+
+            MouseDown += (s, e) =>
+            {
+                if (e.Button == MouseButtons.Left)
+                {
+                    _dragging = true;
+                    _moved = false;
+                    _dragStart = Cursor.Position;
+                    _startLeft = Left;
+                }
+            };
+            MouseMove += (s, e) =>
+            {
+                if (_dragging)
+                {
+                    int dx = Cursor.Position.X - _dragStart.X;
+                    if (Math.Abs(dx) > 4) _moved = true;
+                    var scr = Screen.PrimaryScreen.Bounds;
+                    Left = Math.Max(4, Math.Min(scr.Right - Width - 4, _startLeft + dx));
+                }
+            };
+            MouseUp += (s, e) =>
+            {
+                if (e.Button == MouseButtons.Left && _dragging)
+                {
+                    _dragging = false;
+                    if (_moved)
+                    {
+                        SaveX(Left);
+                    }
+                    else if (_onClick != null)
+                    {
+                        _onClick(Left);
+                    }
+                }
+            };
+
+            _zTimer = new System.Windows.Forms.Timer { Interval = 1000 };
+            _zTimer.Tick += (s, e) => EnforceTaskbarZOrder();
+            _zTimer.Start();
+        }
+
+        protected override bool ShowWithoutActivation { get { return true; } }
+
+        protected override CreateParams CreateParams
+        {
+            get
+            {
+                CreateParams cp = base.CreateParams;
+                cp.ExStyle |= 0x00000080; // WS_EX_TOOLWINDOW (hide from Alt+Tab)
+                cp.ExStyle |= 0x08000000; // WS_EX_NOACTIVATE
+                return cp;
+            }
+        }
+
+        static int LoadSavedX()
+        {
+            try
+            {
+                using (var key = Registry.CurrentUser.OpenSubKey(@"Software\AIQuotaTray", false))
+                {
+                    if (key != null)
+                    {
+                        object v = key.GetValue("PillX");
+                        if (v != null) return Convert.ToInt32(v);
+                    }
+                }
+            }
+            catch { }
+            return 14;
+        }
+
+        static void SaveX(int x)
+        {
+            try
+            {
+                using (var key = Registry.CurrentUser.CreateSubKey(@"Software\AIQuotaTray"))
+                    if (key != null) key.SetValue("PillX", x);
+            }
+            catch { }
+        }
+
+        public void PositionOnTaskbar(int x)
+        {
+            var scr = Screen.PrimaryScreen.Bounds;
+            var wa = Screen.PrimaryScreen.WorkingArea;
+            int tbHeight = scr.Bottom - wa.Bottom;
+            if (tbHeight < 30) tbHeight = 48;
+            int y = scr.Bottom - tbHeight + (tbHeight - Height) / 2;
+            Location = new Point(Math.Max(4, Math.Min(scr.Right - Width - 4, x)), y);
+        }
+
+        public void SetUserVisible(bool vis)
+        {
+            _userHidden = !vis;
+            if (_userHidden) Hide();
+            else { Show(); EnforceTaskbarZOrder(); }
+        }
+
+        void EnforceTaskbarZOrder()
+        {
+            if (_userHidden) return;
+            if (WinCred.IsForegroundFullscreen())
+            {
+                if (Visible) Hide();
+                return;
+            }
+            if (!Visible) Show();
+            WinCred.SetWindowPos(Handle, WinCred.HWND_TOPMOST, 0, 0, 0, 0,
+                WinCred.SWP_NOMOVE | WinCred.SWP_NOSIZE | WinCred.SWP_NOACTIVATE);
+        }
+
+        public void UpdateLayout()
+        {
+            int cnt = ProviderPrefs.EnabledCount();
+            int targetW = cnt == 0 ? 116 : (cnt * 105 + 4);
+            if (Width != targetW)
+            {
+                Width = targetW;
+                PositionOnTaskbar(Left);
+            }
+            Invalidate();
+        }
+
+        public void SetData(QuotaResult data)
+        {
+            if (data != null) _data = data;
+            Invalidate();
+        }
+
+        static Color PillNumColor(int? pct)
+        {
+            if (!pct.HasValue) return Color.FromArgb(148, 163, 184);
+            if (pct.Value < 20) return Color.FromArgb(248, 113, 113);
+            if (pct.Value < 50) return Color.FromArgb(251, 191, 36);
+            return Color.FromArgb(248, 250, 252);
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            var g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
+
+            // Subtle border matching Win11 dark taskbar
+            using (var pen = new Pen(Color.FromArgb(52, 58, 74), 1))
+                g.DrawRectangle(pen, 0, 0, Width - 1, Height - 1);
+
+            using (var fMain = new Font("Segoe UI Semibold", 9.5f))
+            using (var fSub = new Font("Segoe UI", 8f))
+            using (var bMuted = new SolidBrush(Color.FromArgb(148, 163, 184)))
+            using (var bSep = new Pen(Color.FromArgb(56, 63, 80), 1))
+            {
+                int slot = 0;
+                if (ProviderPrefs.EnabledCount() == 0)
+                {
+                    g.DrawString("AI Seçiniz", fSub, bMuted, 26, 9);
+                    return;
+                }
+                if (ProviderPrefs.EnableClaude)
+                {
+                    DrawPillSegment(g, slot * 105, slot > 0, Color.FromArgb(217, 119, 87), "C",
+                        _data.ClaudeSessionLeft, _data.ClaudeWeeklyLeft, _data.ClaudeResetCredits, fMain, fSub, bMuted, bSep);
+                    slot++;
+                }
+                if (ProviderPrefs.EnableGemini)
+                {
+                    DrawPillSegment(g, slot * 105, slot > 0, Color.FromArgb(59, 130, 246), "G",
+                        _data.GeminiSessionLeft, _data.GeminiWeeklyLeft, null, fMain, fSub, bMuted, bSep);
+                    slot++;
+                }
+                if (ProviderPrefs.EnableCodex)
+                {
+                    DrawPillSegment(g, slot * 105, slot > 0, Color.FromArgb(16, 163, 127), "X",
+                        _data.CodexPrimaryLeft, _data.CodexSecondaryLeft, _data.CodexResetCredits, fMain, fSub, bMuted, bSep);
+                }
+            }
+        }
+
+        void DrawPillSegment(Graphics g, int x, bool drawDivider, Color dotColor, string prefix, int? p1, int? p2,
+            int? resetCount, Font fMain, Font fSub, Brush bMuted, Pen bSep)
+        {
+            if (drawDivider) g.DrawLine(bSep, x + 2, 8, x + 2, Height - 8);
+            using (var bDot = new SolidBrush(dotColor))
+                g.FillEllipse(bDot, x + 10, 13, 8, 8);
+            string s1 = p1.HasValue ? (p1.Value + "%") : "—";
+            string s2 = p2.HasValue ? ("/" + p2.Value + "%") : "";
+            using (var bVal = new SolidBrush(PillNumColor(p1)))
+                g.DrawString(prefix + " " + s1, fMain, bVal, x + 22, 8);
+            g.DrawString(s2, fSub, bMuted, x + 68, 10);
+
+            if (resetCount.HasValue && resetCount.Value > 0)
+            {
+                string cnt = resetCount.Value > 9 ? "9+" : resetCount.Value.ToString();
+                var badge = new Rectangle(x + 89, 2, 13, 13);
+                using (var bRed = new SolidBrush(Color.FromArgb(239, 68, 68)))
+                using (var bWhite = new SolidBrush(Color.White))
+                using (var fBadge = new Font("Segoe UI", 6.5f, FontStyle.Bold))
+                using (var sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center })
+                {
+                    g.FillEllipse(bRed, badge);
+                    g.DrawString(cnt, fBadge, bWhite, new RectangleF(badge.X, badge.Y - 0.5f, badge.Width, badge.Height), sf);
+                }
+            }
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing && _zTimer != null) _zTimer.Dispose();
+            base.Dispose(disposing);
+        }
+    }
+
+    class SetupForm : Form
+    {
+        Label _lblClaude, _lblGemini, _lblCodex;
+        Button _btnClaude, _btnGemini, _btnCodex;
+        CheckBox _chkClaude, _chkGemini, _chkCodex;
+        CheckBox _chkShowPill, _chkStartup;
+        ComboBox _cmbInterval;
+        bool _prevClaudeAuth, _prevAgAuth, _prevCodexAuth;
+        Action _onDone;
+
+        public SetupForm(Action onDone)
+        {
+            try { Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { }
+            _onDone = onDone;
+            Text = "AI Quota — Ayarlar & AI Kurulumu";
+            Size = new Size(465, 515);
+            FormBorderStyle = FormBorderStyle.FixedDialog;
+            MaximizeBox = false;
+            StartPosition = FormStartPosition.CenterScreen;
+            BackColor = Color.FromArgb(20, 23, 31);
+            ForeColor = Color.FromArgb(241, 245, 249);
+            Font = new Font("Segoe UI", 9f);
+            TopMost = true;
+
+            var title = new Label
+            {
+                Text = "AI Sağlayıcıları & Ayarlar",
+                Font = new Font("Segoe UI Semibold", 11.5f),
+                ForeColor = Color.White,
+                Location = new Point(18, 14),
+                AutoSize = true
+            };
+            var sub = new Label
+            {
+                Text = "Takip etmek istediğiniz AI firmalarını seçin, eksikleri tek tıkla kurun.",
+                ForeColor = Color.FromArgb(148, 163, 184),
+                Location = new Point(18, 39),
+                AutoSize = true
+            };
+            Controls.Add(title);
+            Controls.Add(sub);
+
+            AddProviderCard(70, "Claude Code (Pro / Max)", ProviderPrefs.EnableClaude,
+                "claude CLI yoksa otomatik kurar ve tarayıcıdan giriş açar.",
+                out _chkClaude, out _lblClaude, out _btnClaude,
+                c => { ProviderPrefs.EnableClaude = c; ProviderPrefs.Save(); if (_onDone != null) _onDone(); },
+                (s, e) => LaunchNpmCliAndLogin("claude", "@anthropic-ai/claude-code", "claude"));
+
+            AddProviderCard(162, "Gemini / Antigravity", ProviderPrefs.EnableGemini,
+                "agy CLI yoksa otomatik kurar ve Google ile giriş açar.",
+                out _chkGemini, out _lblGemini, out _btnGemini,
+                c => { ProviderPrefs.EnableGemini = c; ProviderPrefs.Save(); if (_onDone != null) _onDone(); },
+                (s, e) => LaunchAntigravityCliAndLogin());
+
+            AddProviderCard(254, "Codex CLI (Plus / Pro)", ProviderPrefs.EnableCodex,
+                "codex CLI yoksa otomatik kurar ve tarayıcıdan giriş açar.",
+                out _chkCodex, out _lblCodex, out _btnCodex,
+                c => { ProviderPrefs.EnableCodex = c; ProviderPrefs.Save(); if (_onDone != null) _onDone(); },
+                (s, e) => LaunchNpmCliAndLogin("codex", "@openai/codex", "codex login"));
+
+            // General settings panel
+            var genPanel = new Panel
+            {
+                Location = new Point(18, 346),
+                Size = new Size(420, 82),
+                BackColor = Color.FromArgb(27, 31, 43)
+            };
+            _chkShowPill = new CheckBox
+            {
+                Text = "Görev çubuğu şeridini göster",
+                Checked = ProviderPrefs.ShowPill,
+                ForeColor = Color.FromArgb(226, 232, 240),
+                Location = new Point(12, 10),
+                AutoSize = true,
+                Cursor = Cursors.Hand
+            };
+            _chkStartup = new CheckBox
+            {
+                Text = "Windows açılışında otomatik başlat",
+                Checked = ProviderPrefs.IsStartupEnabled(),
+                ForeColor = Color.FromArgb(226, 232, 240),
+                Location = new Point(12, 34),
+                AutoSize = true,
+                Cursor = Cursors.Hand
+            };
+            var lblInt = new Label
+            {
+                Text = "Yenileme sıklığı:",
+                ForeColor = Color.FromArgb(148, 163, 184),
+                Location = new Point(12, 58),
+                AutoSize = true
+            };
+            _cmbInterval = new ComboBox
+            {
+                DropDownStyle = ComboBoxStyle.DropDownList,
+                Location = new Point(118, 54),
+                Size = new Size(92, 22),
+                BackColor = Color.FromArgb(36, 42, 58),
+                ForeColor = Color.White,
+                FlatStyle = FlatStyle.Flat
+            };
+            _cmbInterval.Items.AddRange(new object[] { "1 dk", "2 dk", "5 dk", "10 dk" });
+            int idx = _cmbInterval.Items.IndexOf(ProviderPrefs.RefreshMinutes + " dk");
+            _cmbInterval.SelectedIndex = idx >= 0 ? idx : 1;
+
+            _chkShowPill.CheckedChanged += (s, e) => { ProviderPrefs.ShowPill = _chkShowPill.Checked; ProviderPrefs.Save(); if (_onDone != null) _onDone(); };
+            _chkStartup.CheckedChanged  += (s, e) => { ProviderPrefs.SetStartup(_chkStartup.Checked); };
+            _cmbInterval.SelectedIndexChanged += (s, e) =>
+            {
+                string sel = (_cmbInterval.SelectedItem ?? "2 dk").ToString().Replace(" dk", "");
+                int mins;
+                if (int.TryParse(sel, out mins)) { ProviderPrefs.RefreshMinutes = mins; ProviderPrefs.Save(); if (_onDone != null) _onDone(); }
+            };
+
+            genPanel.Controls.AddRange(new Control[] { _chkShowPill, _chkStartup, lblInt, _cmbInterval });
+            Controls.Add(genPanel);
+
+            var btnRefresh = new Button
+            {
+                Text = "Kaydet & Yenile",
+                Location = new Point(18, 438),
+                Size = new Size(150, 32),
+                FlatStyle = FlatStyle.Flat,
+                BackColor = Color.FromArgb(37, 99, 235),
+                ForeColor = Color.White,
+                Cursor = Cursors.Hand
+            };
+            btnRefresh.FlatAppearance.BorderSize = 0;
+            btnRefresh.Click += (s, e) => { RefreshStatus(); if (_onDone != null) _onDone(); };
+
+            var btnUpdate = new Button
+            {
+                Text = "Güncelleme (v" + AppUpdater.CurrentVersion + ")",
+                Location = new Point(176, 438),
+                Size = new Size(162, 32),
+                FlatStyle = FlatStyle.Flat,
+                BackColor = Color.FromArgb(46, 54, 72),
+                ForeColor = Color.White,
+                Cursor = Cursors.Hand
+            };
+            btnUpdate.FlatAppearance.BorderSize = 0;
+            btnUpdate.Click += (s, e) => AppUpdater.CheckAndPrompt(true, this, null, () => Application.Exit());
+
+            var btnClose = new Button
+            {
+                Text = "Kapat",
+                Location = new Point(346, 438),
+                Size = new Size(92, 32),
+                FlatStyle = FlatStyle.Flat,
+                BackColor = Color.FromArgb(40, 46, 61),
+                ForeColor = Color.White,
+                Cursor = Cursors.Hand
+            };
+            btnClose.FlatAppearance.BorderSize = 0;
+            btnClose.Click += (s, e) => Close();
+
+            Controls.Add(btnRefresh);
+            Controls.Add(btnUpdate);
+            Controls.Add(btnClose);
+            RefreshStatus();
+
+            var poll = new System.Windows.Forms.Timer { Interval = 2000 };
+            poll.Tick += (s, e) => RefreshStatus();
+            poll.Start();
+            FormClosed += (s, e) => { poll.Stop(); poll.Dispose(); };
+        }
+
+        void AddProviderCard(int y, string name, bool isEnabled, string desc, out CheckBox chk, out Label statusLbl, out Button actionBtn, Action<bool> onToggle, EventHandler onClick)
+        {
+            var panel = new Panel
+            {
+                Location = new Point(18, y),
+                Size = new Size(420, 82),
+                BackColor = Color.FromArgb(27, 31, 43)
+            };
+            chk = new CheckBox
+            {
+                Text = name,
+                Checked = isEnabled,
+                Font = new Font("Segoe UI Semibold", 9.5f),
+                ForeColor = Color.White,
+                Location = new Point(12, 8),
+                AutoSize = true,
+                Cursor = Cursors.Hand
+            };
+            var localChk = chk;
+            chk.CheckedChanged += (s, e) => { if (onToggle != null) onToggle(localChk.Checked); };
+            statusLbl = new Label
+            {
+                Text = "Kontrol ediliyor...",
+                Font = new Font("Segoe UI Semibold", 8.5f),
+                Location = new Point(12, 33),
+                AutoSize = true
+            };
+            var lblDesc = new Label
+            {
+                Text = desc,
+                Font = new Font("Segoe UI", 8f),
+                ForeColor = Color.FromArgb(148, 163, 184),
+                Location = new Point(12, 54),
+                Size = new Size(278, 22)
+            };
+            actionBtn = new Button
+            {
+                Text = "Kur / Giriş Yap",
+                Location = new Point(296, 23),
+                Size = new Size(112, 34),
+                FlatStyle = FlatStyle.Flat,
+                BackColor = Color.FromArgb(46, 54, 72),
+                ForeColor = Color.White,
+                Cursor = Cursors.Hand
+            };
+            actionBtn.FlatAppearance.BorderSize = 0;
+            actionBtn.Click += onClick;
+
+            panel.Controls.Add(chk);
+            panel.Controls.Add(statusLbl);
+            panel.Controls.Add(lblDesc);
+            panel.Controls.Add(actionBtn);
+            Controls.Add(panel);
+        }
+
+        static bool HasCommand(string exeName)
+        {
+            string npmCmd = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "npm", exeName + ".cmd");
+            if (File.Exists(npmCmd)) return true;
+            string wingetLink = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Microsoft", "WinGet", "Links", exeName + ".exe");
+            if (File.Exists(wingetLink)) return true;
+            string pathEnv = Environment.GetEnvironmentVariable("PATH") ?? "";
+            foreach (string dir in pathEnv.Split(';'))
+            {
+                if (string.IsNullOrWhiteSpace(dir)) continue;
+                try
+                {
+                    if (File.Exists(Path.Combine(dir.Trim(), exeName + ".exe")) ||
+                        File.Exists(Path.Combine(dir.Trim(), exeName + ".cmd")))
+                        return true;
+                }
+                catch { }
+            }
+            return false;
+        }
+
+        public static bool HasAnyCredentials()
+        {
+            string claudeCred = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".claude", ".credentials.json");
+            string codexHome = Environment.GetEnvironmentVariable("CODEX_HOME");
+            string codexCred = !string.IsNullOrWhiteSpace(codexHome)
+                ? Path.Combine(codexHome, "auth.json")
+                : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".codex", "auth.json");
+            bool hasAg = WinCred.Read("gemini:antigravity") != null || QuotaFetcher.LastGeminiOk;
+            return File.Exists(claudeCred) || File.Exists(codexCred) || hasAg;
+        }
+
+        public void RefreshStatus()
+        {
+            string claudeCred = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".claude", ".credentials.json");
+            bool hasClaudeCli = HasCommand("claude");
+            bool hasClaudeAuth = File.Exists(claudeCred);
+            _lblClaude.Text = hasClaudeAuth ? "● Oturum Aktif" : (hasClaudeCli ? "● Oturum Açılmamış (CLI kurulu)" : "● CLI Kurulu Değil");
+            _lblClaude.ForeColor = hasClaudeAuth ? Color.FromArgb(34, 197, 94) : Color.FromArgb(245, 158, 11);
+            _btnClaude.Text = hasClaudeCli ? (hasClaudeAuth ? "Tekrar Giriş" : "Giriş Yap") : "CLI Kur + Giriş";
+
+            bool hasAg = WinCred.Read("gemini:antigravity") != null || QuotaFetcher.LastGeminiOk;
+            bool hasAgyCli = HasCommand("agy");
+            _lblGemini.Text = hasAg ? "● Oturum Aktif" : (hasAgyCli ? "● Oturum Açılmamış (agy kurulu)" : "● CLI Kurulu Değil (agy)");
+            _lblGemini.ForeColor = hasAg ? Color.FromArgb(34, 197, 94) : Color.FromArgb(245, 158, 11);
+            _btnGemini.Text = hasAgyCli ? (hasAg ? "Tekrar Giriş" : "Giriş Yap (agy)") : "CLI Kur + Giriş";
+
+            string codexHome = Environment.GetEnvironmentVariable("CODEX_HOME");
+            string codexCred = !string.IsNullOrWhiteSpace(codexHome)
+                ? Path.Combine(codexHome, "auth.json")
+                : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".codex", "auth.json");
+            bool hasCodexCli = HasCommand("codex");
+            bool hasCodexAuth = File.Exists(codexCred);
+            _lblCodex.Text = hasCodexAuth ? "● Oturum Aktif" : (hasCodexCli ? "● Oturum Açılmamış (CLI kurulu)" : "● CLI Kurulu Değil");
+            _lblCodex.ForeColor = hasCodexAuth ? Color.FromArgb(34, 197, 94) : Color.FromArgb(245, 158, 11);
+            _btnCodex.Text = hasCodexCli ? (hasCodexAuth ? "Hesap Değiştir" : "Giriş Yap") : "CLI Kur + Giriş";
+
+            bool changed = (hasClaudeAuth && !_prevClaudeAuth) || (hasAg && !_prevAgAuth) || (hasCodexAuth && !_prevCodexAuth);
+            _prevClaudeAuth = hasClaudeAuth;
+            _prevAgAuth = hasAg;
+            _prevCodexAuth = hasCodexAuth;
+            if (changed && _onDone != null) _onDone();
+        }
+
+        static void RunTempPsScript(string name, string content)
+        {
+            string scriptPath = Path.Combine(Path.GetTempPath(), "aiquota_" + name + ".ps1");
+            File.WriteAllText(scriptPath, content, new UTF8Encoding(true));
+            Process.Start(new ProcessStartInfo
+            {
+                FileName = "powershell.exe",
+                Arguments = "-NoExit -ExecutionPolicy Bypass -File \"" + scriptPath + "\"",
+                UseShellExecute = true
+            });
+        }
+
+        static void LaunchNpmCliAndLogin(string cmdName, string npmPkg, string loginCmd)
+        {
+            string ps = string.Join("\r\n", new[]
+            {
+                "$ErrorActionPreference = 'Continue'",
+                "$env:PATH = [Environment]::GetEnvironmentVariable('PATH','Machine') + ';' + [Environment]::GetEnvironmentVariable('PATH','User') + ';' + (Join-Path $env:APPDATA 'npm')",
+                "if (-not (Get-Command npm -ErrorAction SilentlyContinue)) {",
+                "  Write-Host 'Node.js bulunamadi, winget ile kuruluyor...' -ForegroundColor Yellow",
+                "  winget install -e --id OpenJS.NodeJS.LTS --accept-package-agreements --accept-source-agreements",
+                "  $env:PATH = [Environment]::GetEnvironmentVariable('PATH','Machine') + ';' + [Environment]::GetEnvironmentVariable('PATH','User') + ';' + (Join-Path $env:APPDATA 'npm')",
+                "}",
+                "if (-not (Get-Command " + cmdName + " -ErrorAction SilentlyContinue)) {",
+                "  Write-Host '" + npmPkg + " kuruluyor...' -ForegroundColor Cyan",
+                "  npm install -g " + npmPkg,
+                "}",
+                "Write-Host 'Giris baslatiliyor: " + loginCmd + "' -ForegroundColor Green",
+                loginCmd,
+                "Write-Host 'Tamamlandi! Bu pencereyi kapatip AI Quota -> Durumu Kontrol Et & Yenile butonuna basin.' -ForegroundColor Green"
+            });
+            RunTempPsScript(cmdName, ps);
+        }
+
+        static void LaunchAntigravityCliAndLogin()
+        {
+            string ps = string.Join("\r\n", new[]
+            {
+                "$ErrorActionPreference = 'Continue'",
+                "$wgLinks = Join-Path $env:LOCALAPPDATA 'Microsoft\\WinGet\\Links'",
+                "$env:PATH = [Environment]::GetEnvironmentVariable('PATH','Machine') + ';' + [Environment]::GetEnvironmentVariable('PATH','User') + ';' + $wgLinks",
+                "if (-not (Get-Command agy -ErrorAction SilentlyContinue)) {",
+                "  Write-Host 'Antigravity CLI (agy) kuruluyor...' -ForegroundColor Cyan",
+                "  winget install -e --id Google.AntigravityCLI --accept-package-agreements --accept-source-agreements",
+                "  $env:PATH = [Environment]::GetEnvironmentVariable('PATH','Machine') + ';' + [Environment]::GetEnvironmentVariable('PATH','User') + ';' + $wgLinks",
+                "}",
+                "if (Get-Command agy -ErrorAction SilentlyContinue) {",
+                "  Write-Host 'Google girisi baslatiliyor (agy login)...' -ForegroundColor Green",
+                "  agy login",
+                "  Write-Host 'Kota kontrol ediliyor (agy usage)...' -ForegroundColor Cyan",
+                "  agy usage",
+                "} else {",
+                "  Write-Host 'agy kurulamadi, Antigravity indirme sayfasi aciliyor...' -ForegroundColor Yellow",
+                "  Start-Process 'https://antigravity.google'",
+                "}",
+                "Write-Host 'Tamamlandi! AI Quota penceresi otomatik guncellenecek.' -ForegroundColor Green"
+            });
+            RunTempPsScript("antigravity", ps);
+        }
+    }
+
+    static class AppUpdater
+    {
+        public const string CurrentVersion = "1.0.0";
+        const string Repo = "EczaciBey/ai-quota-tray";
+        static string _notifiedVersion = "";
+
+        static Version ParseVer(string tag)
+        {
+            if (string.IsNullOrWhiteSpace(tag)) return null;
+            tag = tag.Trim().TrimStart('v', 'V');
+            Version v;
+            if (Version.TryParse(tag, out v)) return v;
+            return null;
+        }
+
+        public static void CheckAndPrompt(bool manual, Form owner, NotifyIcon tray, Action onBeforeInstall)
+        {
+            Task.Run(() =>
+            {
+                try
+                {
+                    var req = (HttpWebRequest)WebRequest.Create("https://api.github.com/repos/" + Repo + "/releases/latest");
+                    req.UserAgent = "AIQuotaTray/" + CurrentVersion;
+                    req.Accept = "application/vnd.github+json";
+                    req.Timeout = 10000;
+                    string json;
+                    using (var resp = (HttpWebResponse)req.GetResponse())
+                    using (var sr = new StreamReader(resp.GetResponseStream(), Encoding.UTF8))
+                        json = sr.ReadToEnd();
+
+                    var ser = new JavaScriptSerializer();
+                    var root = ser.DeserializeObject(json) as Dictionary<string, object>;
+                    if (root == null) return;
+                    object tagObj;
+                    if (!root.TryGetValue("tag_name", out tagObj) || tagObj == null) return;
+                    string tag = tagObj.ToString();
+                    Version latest = ParseVer(tag);
+                    Version cur = ParseVer(CurrentVersion);
+                    if (latest == null || cur == null) return;
+
+                    if (latest <= cur)
+                    {
+                        if (manual && owner != null && !owner.IsDisposed)
+                            owner.BeginInvoke((Action)(() => MessageBox.Show(owner,
+                                "En güncel sürümü kullanıyorsunuz (v" + CurrentVersion + ").",
+                                "AI Quota Güncelleme", MessageBoxButtons.OK, MessageBoxIcon.Information)));
+                        return;
+                    }
+
+                    string setupUrl = null;
+                    object assetsObj;
+                    if (root.TryGetValue("assets", out assetsObj) && assetsObj is IEnumerable)
+                    {
+                        foreach (var aObj in (IEnumerable)assetsObj)
+                        {
+                            var a = aObj as Dictionary<string, object>;
+                            if (a == null) continue;
+                            object nObj, uObj;
+                            if (a.TryGetValue("name", out nObj) && a.TryGetValue("browser_download_url", out uObj))
+                            {
+                                if (nObj != null && nObj.ToString().Equals("AIQuota-Setup.exe", StringComparison.OrdinalIgnoreCase))
+                                {
+                                    setupUrl = uObj.ToString();
+                                    break;
+                                }
+                            }
+                        }
+                    }
+
+                    if (!manual)
+                    {
+                        if (tray != null && _notifiedVersion != tag)
+                        {
+                            _notifiedVersion = tag;
+                            if (owner != null && !owner.IsDisposed)
+                                owner.BeginInvoke((Action)(() => tray.ShowBalloonTip(7000,
+                                    "AI Quota Güncellemesi Var!",
+                                    "Yeni sürüm (" + tag + ") yayında. Güncellemek için Ayarlar → Güncelleme butonuna basın.",
+                                    ToolTipIcon.Info)));
+                        }
+                        return;
+                    }
+
+                    if (string.IsNullOrEmpty(setupUrl))
+                    {
+                        if (owner != null && !owner.IsDisposed)
+                            owner.BeginInvoke((Action)(() => MessageBox.Show(owner,
+                                "Yeni sürüm (" + tag + ") bulundu ancak kurulum dosyası eklenmemiş.",
+                                "AI Quota Güncelleme", MessageBoxButtons.OK, MessageBoxIcon.Warning)));
+                        return;
+                    }
+
+                    Action promptInstall = () =>
+                    {
+                        var r = MessageBox.Show(owner,
+                            "Yeni sürüm bulundu: " + tag + " (mevcut: v" + CurrentVersion + ")\n\nŞimdi indirilip kurulsun mu?",
+                            "AI Quota Güncelleme", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
+                        if (r != DialogResult.Yes) return;
+                        try
+                        {
+                            string tmpPath = Path.Combine(Path.GetTempPath(), "AIQuota-Setup.exe");
+                            using (var wc = new WebClient())
+                            {
+                                wc.Headers["User-Agent"] = "AIQuotaTray/" + CurrentVersion;
+                                wc.DownloadFile(setupUrl, tmpPath);
+                            }
+                            Process.Start(new ProcessStartInfo { FileName = tmpPath, UseShellExecute = true });
+                            if (onBeforeInstall != null) onBeforeInstall();
+                        }
+                        catch (Exception ex)
+                        {
+                            MessageBox.Show(owner, "Güncelleme indirilemedi: " + ex.Message,
+                                "AI Quota", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                        }
+                    };
+
+                    if (owner != null && !owner.IsDisposed) owner.BeginInvoke(promptInstall);
+                }
+                catch
+                {
+                    if (manual && owner != null && !owner.IsDisposed)
+                        owner.BeginInvoke((Action)(() => MessageBox.Show(owner,
+                            "Güncelleme kontrol edilemedi. İnternet bağlantınızı kontrol edin.",
+                            "AI Quota Güncelleme", MessageBoxButtons.OK, MessageBoxIcon.Warning)));
+                }
+            });
+        }
+    }
+
+    class TrayApp : ApplicationContext
+    {
+        NotifyIcon _tray;
+        IntPtr _iconHandle = IntPtr.Zero;
+        PopupForm _popup;
+        SetupForm _setup;
+        TaskbarPillForm _pill;
+        System.Windows.Forms.Timer _timer;
+        bool _refreshing;
+        bool _lastOk;
+
+        public TrayApp(bool openSettingsOnStart)
+        {
+            try { ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12 | (SecurityProtocolType)12288; }
+            catch { ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12; }
+            _popup = new PopupForm(() => { QuotaFetcher.ClearBackoff(); RefreshAsync(); }, OpenSetup);
+            var h = _popup.Handle;
+            _popup.UpdateHeightAndReposition();
+
+            var menu = new ContextMenuStrip();
+            menu.Items.Add("Detay Paneli Aç / Kapat", null, (s, e) => TogglePopup(null));
+            menu.Items.Add("Şimdi Yenile", null, (s, e) => { QuotaFetcher.ClearBackoff(); RefreshAsync(); });
+            menu.Items.Add("Ayarlar...", null, (s, e) => OpenSetup());
+            menu.Items.Add(new ToolStripSeparator());
+            menu.Items.Add("Çıkış", null, (s, e) => ExitApp());
+
+            _pill = new TaskbarPillForm(anchorX => TogglePopup(anchorX), menu);
+            _pill.UpdateLayout();
+            _pill.SetUserVisible(ProviderPrefs.ShowPill);
+
+            _tray = new NotifyIcon
+            {
+                Text = "AI Quota — Yükleniyor...",
+                ContextMenuStrip = menu,
+                Visible = true
+            };
+            SetTrayIcon();
+            _tray.MouseClick += (s, e) =>
+            {
+                if (e.Button == MouseButtons.Left) TogglePopup(null);
+            };
+
+            _timer = new System.Windows.Forms.Timer { Interval = ProviderPrefs.RefreshMinutes * 60000 };
+            _timer.Tick += (s, e) => RefreshAsync();
+            _timer.Start();
+
+            // Boot-time retry: if Wi-Fi wasn't ready at login, retry once after 15s + check for GitHub updates
+            var bootTimer = new System.Windows.Forms.Timer { Interval = 15000 };
+            bootTimer.Tick += (s, e) =>
+            {
+                bootTimer.Stop();
+                bootTimer.Dispose();
+                if (!_lastOk) RefreshAsync();
+                AppUpdater.CheckAndPrompt(false, _popup, _tray, ExitApp);
+            };
+            bootTimer.Start();
+
+            // Periodic update check every 6 hours
+            var updTimer = new System.Windows.Forms.Timer { Interval = 6 * 60 * 60 * 1000 };
+            updTimer.Tick += (s, e) => AppUpdater.CheckAndPrompt(false, _popup, _tray, ExitApp);
+            updTimer.Start();
+
+            RefreshAsync();
+            if (openSettingsOnStart || !SetupForm.HasAnyCredentials())
+            {
+                var firstRunTimer = new System.Windows.Forms.Timer { Interval = 500 };
+                firstRunTimer.Tick += (s, e) =>
+                {
+                    firstRunTimer.Stop();
+                    firstRunTimer.Dispose();
+                    OpenSetup();
+                };
+                firstRunTimer.Start();
+            }
+        }
+
+        void ApplyProviderChange()
+        {
+            ProviderPrefs.Save();
+            _popup.UpdateHeightAndReposition();
+            _pill.UpdateLayout();
+            _pill.SetUserVisible(ProviderPrefs.ShowPill);
+            _timer.Interval = ProviderPrefs.RefreshMinutes * 60000;
+            QuotaFetcher.ClearBackoff();
+            RefreshAsync();
+        }
+
+        void OpenSetup()
+        {
+            if (_setup == null || _setup.IsDisposed)
+            {
+                _setup = new SetupForm(() => ApplyProviderChange());
+                _setup.Show();
+            }
+            else
+            {
+                _setup.RefreshStatus();
+                _setup.Show();
+                _setup.Activate();
+            }
+        }
+
+        void SetTrayIcon()
+        {
+            try
+            {
+                _tray.Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath);
+                return;
+            }
+            catch { }
+            using (var bmp = new Bitmap(32, 32))
+            using (var g = Graphics.FromImage(bmp))
+            {
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                g.Clear(Color.Transparent);
+                using (var b1 = new SolidBrush(Color.FromArgb(217, 119, 87)))
+                    g.FillPie(b1, 2, 2, 28, 28, 90, 180);
+                using (var b2 = new SolidBrush(Color.FromArgb(59, 130, 246)))
+                    g.FillPie(b2, 2, 2, 28, 28, 270, 180);
+                using (var b3 = new SolidBrush(Color.FromArgb(20, 23, 31)))
+                    g.FillEllipse(b3, 10, 10, 12, 12);
+                _iconHandle = bmp.GetHicon();
+                _tray.Icon = Icon.FromHandle(_iconHandle);
+            }
+        }
+
+        void TogglePopup(int? anchorX)
+        {
+            if (_popup.Visible)
+            {
+                _popup.Hide();
+            }
+            else
+            {
+                if (anchorX.HasValue) _popup.PositionAbovePoint(anchorX.Value);
+                else _popup.PositionBottomRight();
+                _popup.Show();
+                _popup.Activate();
+            }
+        }
+
+        static string TrimTip(string s)
+        {
+            return s.Length > 63 ? s.Substring(0, 63) : s;
+        }
+
+        void CheckEarlyReset(string providerName, bool ok, int? prevLeft, string prevResetAt, int? newLeft)
+        {
+            if (!ok || !prevLeft.HasValue || !newLeft.HasValue) return;
+            if (newLeft.Value - prevLeft.Value < 25) return;
+            if (string.IsNullOrWhiteSpace(prevResetAt)) return;
+            DateTimeOffset scheduled;
+            if (!DateTimeOffset.TryParse(prevResetAt, out scheduled)) return;
+            if (DateTimeOffset.UtcNow < scheduled.ToUniversalTime().AddMinutes(-5))
+            {
+                _tray.ShowBalloonTip(7000, providerName + " Erken Sıfırlandı!",
+                    "Haftalık kotan planlanan zamandan önce yenilendi: %" + prevLeft.Value + " → %" + newLeft.Value,
+                    ToolTipIcon.Info);
+            }
+        }
+
+        void RefreshAsync()
+        {
+            if (_refreshing) return;
+            _refreshing = true;
+            _popup.SetData(null, true);
+            bool uC = ProviderPrefs.EnableClaude;
+            bool uG = ProviderPrefs.EnableGemini;
+            bool uX = ProviderPrefs.EnableCodex;
+            var prev = QuotaFetcher.GetLastGoodSnapshot();
+            Task.Run(() => QuotaFetcher.FetchAll(uC, uG, uX)).ContinueWith(t =>
+            {
+                var res = t.IsFaulted ? new QuotaResult() : t.Result;
+                _popup.BeginInvoke((Action)(() =>
+                {
+                    _refreshing = false;
+                    _lastOk = (!uC || res.ClaudeOk) && (!uG || res.GeminiOk) && (!uX || res.CodexOk);
+                    _popup.SetData(res, false);
+                    _pill.SetData(res);
+
+                    var parts = new List<string>();
+                    if (uC) parts.Add(res.ClaudeSessionLeft.HasValue ? ("C:" + res.ClaudeSessionLeft + "%/" + (res.ClaudeWeeklyLeft ?? 0) + "%") : "C:—");
+                    if (uG) parts.Add(res.GeminiSessionLeft.HasValue ? ("G:" + res.GeminiSessionLeft + "%/" + (res.GeminiWeeklyLeft ?? 0) + "%") : "G:—");
+                    if (uX) parts.Add(res.CodexPrimaryLeft.HasValue ? ("X:" + res.CodexPrimaryLeft + "%" + (res.CodexSecondaryLeft.HasValue ? "/" + res.CodexSecondaryLeft + "%" : "")) : "X:—");
+                    _tray.Text = TrimTip(parts.Count > 0 ? ("AI Quota | " + string.Join(" | ", parts)) : "AI Quota");
+
+                    // Persistent banked reset alerts (survive PC shutdown via cache.json)
+                    if (uC && res.ClaudeOk && res.ClaudeResetCredits.HasValue)
+                    {
+                        if (prev.ClaudeResetCredits.HasValue && res.ClaudeResetCredits.Value > prev.ClaudeResetCredits.Value)
+                        {
+                            _tray.ShowBalloonTip(7000, "Claude Banked Reset Geldi!",
+                                "Yeni reset kredisi tanımlandı: " + res.ClaudeResetCredits.Value + " adet kullanılabilir.",
+                                ToolTipIcon.Info);
+                        }
+                    }
+                    if (uX && res.CodexOk && res.CodexResetCredits.HasValue)
+                    {
+                        if (prev.CodexResetCredits.HasValue && res.CodexResetCredits.Value > prev.CodexResetCredits.Value)
+                        {
+                            _tray.ShowBalloonTip(7000, "Codex Banked Reset Geldi!",
+                                "Yeni reset kredisi tanımlandı: " + res.CodexResetCredits.Value + " adet kullanılabilir.",
+                                ToolTipIcon.Info);
+                        }
+                    }
+
+                    // Persistent early/surprise weekly reset alerts (survive PC shutdown via cache.json)
+                    if (uC) CheckEarlyReset("Claude", res.ClaudeOk, prev.ClaudeWeeklyLeft, prev.ClaudeWeeklyResetAt, res.ClaudeWeeklyLeft);
+                    if (uG) CheckEarlyReset("Gemini", res.GeminiOk, prev.GeminiWeeklyLeft, prev.GeminiWeeklyResetAt, res.GeminiWeeklyLeft);
+                    if (uX) CheckEarlyReset("Codex",  res.CodexOk,  prev.CodexSecondaryLeft, prev.CodexSecondaryResetAt, res.CodexSecondaryLeft);
+                }));
+            });
+        }
+
+        void ExitApp()
+        {
+            _timer.Stop();
+            _tray.Visible = false;
+            _tray.Dispose();
+            if (_iconHandle != IntPtr.Zero) WinCred.DestroyIcon(_iconHandle);
+            _pill.Close();
+            _popup.Close();
+            ExitThread();
+        }
+    }
+
+    static class Program
+    {
+        [STAThread]
+        static void Main(string[] args)
+        {
+            bool openSetup = args != null && args.Length > 0 && args[0].Equals("--setup", StringComparison.OrdinalIgnoreCase);
+            bool created;
+            using (var mutex = new Mutex(true, "Local\\AIQuotaTray_SingleInstance_v1", out created))
+            {
+                if (!created) return;
+                Application.EnableVisualStyles();
+                Application.SetCompatibleTextRenderingDefault(false);
+                Application.Run(new TrayApp(openSetup));
+            }
+        }
+    }
+}

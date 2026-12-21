@@ -1,0 +1,6 @@
+# Local runtime cache (contains user quota state)
+cache.json
+*.tmp
+*.log
+err.log
+stderr.txt
