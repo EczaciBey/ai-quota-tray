@@ -16,7 +16,7 @@ Start-Sleep -Milliseconds 300
 & $csc /nologo /target:winexe /optimize+ "/win32icon:$ico" "/out:$trayExe" /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.Web.Extensions.dll $trayCs
 if ($LASTEXITCODE -ne 0) { exit 1 }
 
-& $csc /nologo /target:winexe /optimize+ "/win32icon:$ico" "/out:$setupExe" /r:System.Windows.Forms.dll /r:System.Drawing.dll "/resource:$trayExe,AIQuotaTray.exe" $setupCs
+& $csc /nologo /target:winexe /optimize+ "/win32icon:$ico" "/out:$setupExe" /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.Web.Extensions.dll "/resource:$trayExe,AIQuotaTray.exe" $setupCs
 if ($LASTEXITCODE -ne 0) { exit 1 }
 
 if (Test-Path "$env:LOCALAPPDATA\AIQuota") {
