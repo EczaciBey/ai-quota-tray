@@ -16,12 +16,12 @@ namespace AIQuotaSetup
 {
     static class AppInfo
     {
-        public const string Version = "1.0.4";
+        public const string Version = "1.0.5";
         public const string Repo = "EczaciBey/ai-quota-tray";
         public const string DefaultNotes =
-            "• Güncelleme penceresi sırası düzeltildi: önce 'Güncellendi' ekranı görünür.\n" +
-            "• 'Tamam' dedikten sonra uygulama sessizce açılır.\n" +
-            "• İlk kurulumda kurulum penceresi kapanıp ardından Ayarlar açılır.";
+            "• Haftalık yüzde artık dinamik renkli (<%20 kırmızı, <%50 sarı).\n" +
+            "• Şeridin altına haftalık tempo barı ve beyaz zaman çentiği eklendi.\n" +
+            "• Ayarlar'a serbest yazı boyutu seçimi (7–24 pt) eklendi.";
 
         public static string InstallDir
         {
