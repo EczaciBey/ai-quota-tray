@@ -941,7 +941,7 @@ namespace AIQuotaTray
                         {
                             { "Authorization", "Bearer " + token },
                             { "anthropic-beta", "oauth-2025-04-20" },
-                            { "User-Agent", "claude-code/2.1.69" }
+                            { "User-Agent", "claude-cli/2.1.332 (external, cli)" }
                         };
                         raw = HttpRequest("https://api.anthropic.com/api/oauth/usage?cedar_ember=1&skip_spend=1", "GET", headers, null);
                         break;
@@ -1004,15 +1004,16 @@ namespace AIQuotaTray
                             if (g == null) continue;
                             string status = (GetVal(g, "status") as string ?? "available").ToLowerInvariant();
                             if (status == "consumed" || status == "used" || status == "expired") continue;
-                            var rem = GetDouble(g, "remaining");
+                            var rem = GetDouble(g, "resets_left") ?? GetDouble(g, "remaining");
                             if (rem.HasValue && rem.Value <= 0) continue;
-                            count += rem.HasValue ? (int)Math.Floor(rem.Value) : 1;
                             string expStr = (GetVal(g, "ends_at") as string) ?? (GetVal(g, "expires_at") as string);
                             DateTimeOffset expDt;
                             if (!string.IsNullOrEmpty(expStr) && DateTimeOffset.TryParse(expStr, out expDt))
                             {
+                                if (expDt <= DateTimeOffset.UtcNow) continue;
                                 if (!earliest.HasValue || expDt < earliest.Value) earliest = expDt;
                             }
+                            count += rem.HasValue ? (int)Math.Floor(rem.Value) : 1;
                         }
                     }
                     res.ClaudeResetCredits = count;
@@ -2959,7 +2960,7 @@ namespace AIQuotaTray
 
     static class AppUpdater
     {
-        public const string CurrentVersion = "1.0.7";
+        public const string CurrentVersion = "1.0.8";
         const string Repo = "EczaciBey/ai-quota-tray";
         static string _notifiedVersion = "";
 

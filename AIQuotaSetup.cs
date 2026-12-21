@@ -16,12 +16,10 @@ namespace AIQuotaSetup
 {
     static class AppInfo
     {
-        public const string Version = "1.0.7";
+        public const string Version = "1.0.8";
         public const string Repo = "EczaciBey/ai-quota-tray";
         public const string DefaultNotes =
-            "• Arka plan sessizleştirildi: oyun, sunum ve Odak Yardımı sırasında agy fallback çalıştırılmaz (10 dk soğuma süresi).\n" +
-            "• Okunabilir koyu bildirim kartları (12 sn, fareyle üzerine gelince durur) ve kalıcı Bildirim Geçmişi eklendi (🔔).\n" +
-            "• Ayarlar penceresindeki gereksiz sağ/alt boşluk düzeltildi.";
+            "• Claude banked reset (cedar_ember) algılama düzeltildi: doğru User-Agent (claude-cli) ve resets_left alanı kullanılıyor.";
 
         public static string InstallDir
         {
