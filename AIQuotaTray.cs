@@ -149,7 +149,19 @@ namespace AIQuotaTray
         public static bool EnableGemini = Load("EnableGemini", true);
         public static bool EnableCodex  = Load("EnableCodex", true);
         public static bool ShowPill     = Load("ShowPill", true);
-        public static int RefreshMinutes = LoadInt("RefreshMinutes", 2);
+        public static bool LowQuotaAlerts = Load("LowQuotaAlerts", true);
+        public static int RefreshMinutes = LoadInt("RefreshMinutes", 2, 1, 60);
+        public static int PillMode       = LoadInt("PillMode", 0, 0, 2); // 0: 5s/7g, 1: 5s, 2: 7g
+        public static int PillOpacity    = LoadInt("PillOpacity", 100, 60, 100);
+        public static int PillScreenIndex = LoadInt("PillScreenIndex", 0, 0, 10);
+
+        public static Screen GetTargetScreen()
+        {
+            var screens = Screen.AllScreens;
+            if (screens != null && PillScreenIndex >= 0 && PillScreenIndex < screens.Length)
+                return screens[PillScreenIndex];
+            return Screen.PrimaryScreen;
+        }
 
         static bool Load(string name, bool def)
         {
@@ -168,7 +180,7 @@ namespace AIQuotaTray
             return def;
         }
 
-        static int LoadInt(string name, int def)
+        static int LoadInt(string name, int def, int minVal, int maxVal)
         {
             try
             {
@@ -180,7 +192,7 @@ namespace AIQuotaTray
                         if (v != null)
                         {
                             int val = Convert.ToInt32(v);
-                            if (val >= 1 && val <= 60) return val;
+                            if (val >= minVal && val <= maxVal) return val;
                         }
                     }
                 }
@@ -224,8 +236,12 @@ namespace AIQuotaTray
                         k.SetValue("EnableClaude", EnableClaude ? 1 : 0, RegistryValueKind.DWord);
                         k.SetValue("EnableGemini", EnableGemini ? 1 : 0, RegistryValueKind.DWord);
                         k.SetValue("EnableCodex",  EnableCodex  ? 1 : 0, RegistryValueKind.DWord);
-                        k.SetValue("ShowPill",     ShowPill     ? 1 : 0, RegistryValueKind.DWord);
+                        k.SetValue("ShowPill",       ShowPill       ? 1 : 0, RegistryValueKind.DWord);
+                        k.SetValue("LowQuotaAlerts", LowQuotaAlerts ? 1 : 0, RegistryValueKind.DWord);
                         k.SetValue("RefreshMinutes", RefreshMinutes, RegistryValueKind.DWord);
+                        k.SetValue("PillMode",       PillMode, RegistryValueKind.DWord);
+                        k.SetValue("PillOpacity",    PillOpacity, RegistryValueKind.DWord);
+                        k.SetValue("PillScreenIndex", PillScreenIndex, RegistryValueKind.DWord);
                     }
                 }
             }
@@ -1230,7 +1246,7 @@ namespace AIQuotaTray
             ShowInTaskbar = false;
             TopMost = true;
             StartPosition = FormStartPosition.Manual;
-            Size = new Size(304, 382);
+            Size = new Size(328, 382);
             BackColor = Color.FromArgb(20, 23, 31);
             DoubleBuffered = true;
 
@@ -1296,13 +1312,13 @@ namespace AIQuotaTray
 
         public void PositionBottomRight()
         {
-            var wa = Screen.PrimaryScreen.WorkingArea;
+            var wa = ProviderPrefs.GetTargetScreen().WorkingArea;
             Location = new Point(wa.Right - Width - 12, wa.Bottom - Height - 12);
         }
 
         public void PositionAbovePoint(int anchorX)
         {
-            var wa = Screen.PrimaryScreen.WorkingArea;
+            var wa = ProviderPrefs.GetTargetScreen().WorkingArea;
             int x = Math.Max(wa.Left + 8, Math.Min(anchorX, wa.Right - Width - 8));
             Location = new Point(x, wa.Bottom - Height - 10);
         }
@@ -1343,15 +1359,54 @@ namespace AIQuotaTray
             }
         }
 
+        static string WithClock(string countdown, string resetAt)
+        {
+            if (string.IsNullOrWhiteSpace(countdown) || countdown == "—" || string.IsNullOrWhiteSpace(resetAt))
+                return countdown;
+            DateTimeOffset dt;
+            if (!DateTimeOffset.TryParse(resetAt, out dt)) return countdown;
+            var local = dt.ToLocalTime();
+            var diff = local - DateTimeOffset.Now;
+            if (diff.TotalSeconds <= 0) return countdown;
+            return countdown + " · " + (diff.TotalHours < 24 ? local.ToString("HH:mm") : local.ToString("dd.MM"));
+        }
+
+        static string ComputePace(int? leftPct, string resetAt, out Color color)
+        {
+            color = Color.FromArgb(148, 163, 184);
+            if (!leftPct.HasValue || string.IsNullOrWhiteSpace(resetAt)) return null;
+            DateTimeOffset dt;
+            if (!DateTimeOffset.TryParse(resetAt, out dt)) return null;
+            double hoursLeft = (dt.ToUniversalTime() - DateTimeOffset.UtcNow).TotalHours;
+            if (hoursLeft <= 0 || hoursLeft > 170) return null;
+            double expectedLeft = (hoursLeft / 168.0) * 100.0;
+            int delta = (int)Math.Round(leftPct.Value - expectedLeft);
+            if (delta >= 6) { color = Color.FromArgb(34, 197, 94); return "+" + delta + "% rahat"; }
+            if (delta <= -6) { color = Color.FromArgb(245, 158, 11); return delta + "% hızlı"; }
+            return "dengeli";
+        }
+
         void DrawRow(Graphics g, int x, int y, int w, string label, int? pct, string reset, Color defColor)
         {
+            DrawRow(g, x, y, w, label, pct, reset, defColor, null, Color.Empty);
+        }
+
+        void DrawRow(Graphics g, int x, int y, int w, string label, int? pct, string reset, Color defColor, string paceText, Color paceColor)
+        {
             using (var fLabel = new Font("Segoe UI", 8.5f))
+            using (var fPace = new Font("Segoe UI", 7.3f))
             using (var fVal = new Font("Segoe UI Semibold", 8.5f))
             using (var bMuted = new SolidBrush(Color.FromArgb(203, 213, 225)))
             using (var bVal = new SolidBrush(Color.FromArgb(248, 250, 252)))
             using (var bTrack = new SolidBrush(Color.FromArgb(42, 48, 64)))
             {
                 g.DrawString(label, fLabel, bMuted, x, y);
+                if (!string.IsNullOrEmpty(paceText))
+                {
+                    var lsz = g.MeasureString(label, fLabel);
+                    using (var bPace = new SolidBrush(paceColor))
+                        g.DrawString(paceText, fPace, bPace, x + lsz.Width + 2, y + 1.5f);
+                }
                 string valStr = pct.HasValue ? ("%" + pct.Value + "  ·  " + reset) : "—";
                 var sz = g.MeasureString(valStr, fVal);
                 g.DrawString(valStr, fVal, bVal, x + w - sz.Width, y);
@@ -1411,12 +1466,28 @@ namespace AIQuotaTray
             if (ProviderPrefs.EnableClaude)
             {
                 var claudeRect = new Rectangle(12, curY, Width - 24, 120);
-                DrawCard(g, claudeRect.X, claudeRect.Y, claudeRect.Width, claudeRect.Height,
-                    _data.ClaudePlan,
-                    _loading ? "Yükleniyor..." : (_data.ClaudeOk ? "Aktif" : _data.ClaudeError),
-                    _data.ClaudeOk,
-                    "Oturum (5s)", _data.ClaudeSessionLeft, _data.ClaudeSessionReset, Color.FromArgb(217, 119, 87),
-                    "Haftalık (7g)", _data.ClaudeWeeklyLeft, _data.ClaudeWeeklyReset, Color.FromArgb(217, 119, 87));
+                using (var bBg = new SolidBrush(Color.FromArgb(27, 31, 43)))
+                using (var pBd = new Pen(Color.FromArgb(40, 46, 61), 1))
+                {
+                    FillRounded(g, bBg, claudeRect, 10);
+                    DrawRounded(g, pBd, claudeRect, 10);
+                }
+                string cStat = _loading ? "Yükleniyor..." : (_data.ClaudeOk ? "Aktif" : _data.ClaudeError);
+                using (var fTitle = new Font("Segoe UI Semibold", 9.2f))
+                using (var fStat = new Font("Segoe UI", 8f))
+                using (var bWhite = new SolidBrush(Color.FromArgb(248, 250, 252)))
+                using (var bStat = new SolidBrush(_data.ClaudeOk ? Color.FromArgb(34, 197, 94) : Color.FromArgb(245, 158, 11)))
+                {
+                    g.DrawString(_data.ClaudePlan, fTitle, bWhite, claudeRect.X + 11, claudeRect.Y + 8);
+                    var sz = g.MeasureString(cStat, fStat);
+                    g.DrawString(cStat, fStat, bStat, claudeRect.Right - sz.Width - 11, claudeRect.Y + 9);
+                }
+                Color cPaceCol;
+                string cPace = ComputePace(_data.ClaudeWeeklyLeft, _data.ClaudeWeeklyResetAt, out cPaceCol);
+                DrawRow(g, claudeRect.X + 11, claudeRect.Y + 32, claudeRect.Width - 22,
+                    "Oturum (5s)", _data.ClaudeSessionLeft, _data.ClaudeSessionReset, Color.FromArgb(217, 119, 87));
+                DrawRow(g, claudeRect.X + 11, claudeRect.Y + 63, claudeRect.Width - 22,
+                    "Haftalık (7g)", _data.ClaudeWeeklyLeft, WithClock(_data.ClaudeWeeklyReset, _data.ClaudeWeeklyResetAt), Color.FromArgb(217, 119, 87), cPace, cPaceCol);
 
                 // Banked reset credits row (cedar_ember)
                 using (var pDiv = new Pen(Color.FromArgb(46, 52, 68), 1))
@@ -1477,8 +1548,10 @@ namespace AIQuotaTray
 
                 if (_data.GeminiWeeklyLeft.HasValue)
                 {
+                    Color gPaceCol;
+                    string gPace = ComputePace(_data.GeminiWeeklyLeft, _data.GeminiWeeklyResetAt, out gPaceCol);
                     DrawRow(g, gemRect.X + 11, gemRect.Y + 63, gemRect.Width - 22,
-                        "Haftalık (7g)", _data.GeminiWeeklyLeft, _data.GeminiWeeklyReset, Color.FromArgb(59, 130, 246));
+                        "Haftalık (7g)", _data.GeminiWeeklyLeft, WithClock(_data.GeminiWeeklyReset, _data.GeminiWeeklyResetAt), Color.FromArgb(59, 130, 246), gPace, gPaceCol);
                 }
                 else
                 {
@@ -1530,8 +1603,10 @@ namespace AIQuotaTray
                     _data.CodexPrimaryLabel, _data.CodexPrimaryLeft, _data.CodexPrimaryReset, Color.FromArgb(16, 163, 127));
                 if (_data.CodexSecondaryLeft.HasValue)
                 {
+                    Color xPaceCol;
+                    string xPace = ComputePace(_data.CodexSecondaryLeft, _data.CodexSecondaryResetAt, out xPaceCol);
                     DrawRow(g, codexRect.X + 11, codexRect.Y + 63, codexRect.Width - 22,
-                        _data.CodexSecondaryLabel, _data.CodexSecondaryLeft, _data.CodexSecondaryReset, Color.FromArgb(16, 163, 127));
+                        _data.CodexSecondaryLabel, _data.CodexSecondaryLeft, WithClock(_data.CodexSecondaryReset, _data.CodexSecondaryResetAt), Color.FromArgb(16, 163, 127), xPace, xPaceCol);
                 }
                 else
                 {
@@ -1645,8 +1720,8 @@ namespace AIQuotaTray
                 {
                     int dx = Cursor.Position.X - _dragStart.X;
                     if (Math.Abs(dx) > 4) _moved = true;
-                    var scr = Screen.PrimaryScreen.Bounds;
-                    Left = Math.Max(4, Math.Min(scr.Right - Width - 4, _startLeft + dx));
+                    var scr = ProviderPrefs.GetTargetScreen().Bounds;
+                    Left = Math.Max(scr.Left + 4, Math.Min(scr.Right - Width - 4, _startLeft + dx));
                 }
             };
             MouseUp += (s, e) =>
@@ -1712,12 +1787,23 @@ namespace AIQuotaTray
 
         public void PositionOnTaskbar(int x)
         {
-            var scr = Screen.PrimaryScreen.Bounds;
-            var wa = Screen.PrimaryScreen.WorkingArea;
+            var target = ProviderPrefs.GetTargetScreen();
+            var scr = target.Bounds;
+            var wa = target.WorkingArea;
             int tbHeight = scr.Bottom - wa.Bottom;
             if (tbHeight < 30) tbHeight = 48;
             int y = scr.Bottom - tbHeight + (tbHeight - Height) / 2;
-            Location = new Point(Math.Max(4, Math.Min(scr.Right - Width - 4, x)), y);
+            Location = new Point(Math.Max(scr.Left + 4, Math.Min(scr.Right - Width - 4, x)), y);
+        }
+
+        public void SnapTo(string pos)
+        {
+            var scr = ProviderPrefs.GetTargetScreen().Bounds;
+            int x = scr.Left + 14;
+            if (pos == "center") x = scr.Left + (scr.Width - Width) / 2;
+            else if (pos == "right") x = scr.Right - Width - 220;
+            PositionOnTaskbar(x);
+            SaveX(Left);
         }
 
         public void SetUserVisible(bool vis)
@@ -1740,15 +1826,20 @@ namespace AIQuotaTray
                 WinCred.SWP_NOMOVE | WinCred.SWP_NOSIZE | WinCred.SWP_NOACTIVATE);
         }
 
+        static int SegmentWidth()
+        {
+            return ProviderPrefs.PillMode == 0 ? 105 : 68;
+        }
+
         public void UpdateLayout()
         {
+            Opacity = Math.Max(0.6, Math.Min(1.0, ProviderPrefs.PillOpacity / 100.0));
             int cnt = ProviderPrefs.EnabledCount();
-            int targetW = cnt == 0 ? 116 : (cnt * 105 + 4);
+            int sw = SegmentWidth();
+            int targetW = cnt == 0 ? 116 : (cnt * sw + 4);
             if (Width != targetW)
-            {
                 Width = targetW;
-                PositionOnTaskbar(Left);
-            }
+            PositionOnTaskbar(Left);
             Invalidate();
         }
 
@@ -1782,6 +1873,7 @@ namespace AIQuotaTray
             using (var bSep = new Pen(Color.FromArgb(56, 63, 80), 1))
             {
                 int slot = 0;
+                int sw = SegmentWidth();
                 if (ProviderPrefs.EnabledCount() == 0)
                 {
                     g.DrawString("AI Seçiniz", fSub, bMuted, 26, 9);
@@ -1789,40 +1881,46 @@ namespace AIQuotaTray
                 }
                 if (ProviderPrefs.EnableClaude)
                 {
-                    DrawPillSegment(g, slot * 105, slot > 0, Color.FromArgb(217, 119, 87), "C",
+                    DrawPillSegment(g, slot * sw, sw, slot > 0, Color.FromArgb(217, 119, 87), "C",
                         _data.ClaudeSessionLeft, _data.ClaudeWeeklyLeft, _data.ClaudeResetCredits, fMain, fSub, bMuted, bSep);
                     slot++;
                 }
                 if (ProviderPrefs.EnableGemini)
                 {
-                    DrawPillSegment(g, slot * 105, slot > 0, Color.FromArgb(59, 130, 246), "G",
+                    DrawPillSegment(g, slot * sw, sw, slot > 0, Color.FromArgb(59, 130, 246), "G",
                         _data.GeminiSessionLeft, _data.GeminiWeeklyLeft, null, fMain, fSub, bMuted, bSep);
                     slot++;
                 }
                 if (ProviderPrefs.EnableCodex)
                 {
-                    DrawPillSegment(g, slot * 105, slot > 0, Color.FromArgb(16, 163, 127), "X",
+                    DrawPillSegment(g, slot * sw, sw, slot > 0, Color.FromArgb(16, 163, 127), "X",
                         _data.CodexPrimaryLeft, _data.CodexSecondaryLeft, _data.CodexResetCredits, fMain, fSub, bMuted, bSep);
                 }
             }
         }
 
-        void DrawPillSegment(Graphics g, int x, bool drawDivider, Color dotColor, string prefix, int? p1, int? p2,
+        void DrawPillSegment(Graphics g, int x, int segW, bool drawDivider, Color dotColor, string prefix, int? p1, int? p2,
             int? resetCount, Font fMain, Font fSub, Brush bMuted, Pen bSep)
         {
             if (drawDivider) g.DrawLine(bSep, x + 2, 8, x + 2, Height - 8);
             using (var bDot = new SolidBrush(dotColor))
                 g.FillEllipse(bDot, x + 10, 13, 8, 8);
-            string s1 = p1.HasValue ? (p1.Value + "%") : "—";
-            string s2 = p2.HasValue ? ("/" + p2.Value + "%") : "";
-            using (var bVal = new SolidBrush(PillNumColor(p1)))
+
+            int? primary = (ProviderPrefs.PillMode == 2) ? p2 : p1;
+            string s1 = primary.HasValue ? (primary.Value + "%") : "—";
+            using (var bVal = new SolidBrush(PillNumColor(primary)))
                 g.DrawString(prefix + " " + s1, fMain, bVal, x + 22, 8);
-            g.DrawString(s2, fSub, bMuted, x + 68, 10);
+
+            if (ProviderPrefs.PillMode == 0)
+            {
+                string s2 = p2.HasValue ? ("/" + p2.Value + "%") : "";
+                g.DrawString(s2, fSub, bMuted, x + 68, 10);
+            }
 
             if (resetCount.HasValue && resetCount.Value > 0)
             {
                 string cnt = resetCount.Value > 9 ? "9+" : resetCount.Value.ToString();
-                var badge = new Rectangle(x + 89, 2, 13, 13);
+                var badge = new Rectangle(x + segW - 16, 2, 13, 13);
                 using (var bRed = new SolidBrush(Color.FromArgb(239, 68, 68)))
                 using (var bWhite = new SolidBrush(Color.White))
                 using (var fBadge = new Font("Segoe UI", 6.5f, FontStyle.Bold))
@@ -1846,17 +1944,19 @@ namespace AIQuotaTray
         Label _lblClaude, _lblGemini, _lblCodex;
         Button _btnClaude, _btnGemini, _btnCodex;
         CheckBox _chkClaude, _chkGemini, _chkCodex;
-        CheckBox _chkShowPill, _chkStartup;
-        ComboBox _cmbInterval;
+        CheckBox _chkShowPill, _chkStartup, _chkLowAlerts;
+        ComboBox _cmbInterval, _cmbPillMode, _cmbOpacity, _cmbScreen;
         bool _prevClaudeAuth, _prevAgAuth, _prevCodexAuth;
         Action _onDone;
+        Action<string> _onSnap;
 
-        public SetupForm(Action onDone)
+        public SetupForm(Action onDone, Action<string> onSnap)
         {
             try { Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { }
             _onDone = onDone;
+            _onSnap = onSnap;
             Text = "AI Quota — Ayarlar & AI Kurulumu";
-            Size = new Size(465, 515);
+            Size = new Size(465, 588);
             FormBorderStyle = FormBorderStyle.FixedDialog;
             MaximizeBox = false;
             StartPosition = FormStartPosition.CenterScreen;
@@ -1905,15 +2005,24 @@ namespace AIQuotaTray
             var genPanel = new Panel
             {
                 Location = new Point(18, 346),
-                Size = new Size(420, 82),
+                Size = new Size(420, 152),
                 BackColor = Color.FromArgb(27, 31, 43)
             };
             _chkShowPill = new CheckBox
             {
-                Text = "Görev çubuğu şeridini göster",
+                Text = "Görev çubuğu şeridi",
                 Checked = ProviderPrefs.ShowPill,
                 ForeColor = Color.FromArgb(226, 232, 240),
                 Location = new Point(12, 10),
+                AutoSize = true,
+                Cursor = Cursors.Hand
+            };
+            _chkLowAlerts = new CheckBox
+            {
+                Text = "Düşük kota uyarısı (<%20)",
+                Checked = ProviderPrefs.LowQuotaAlerts,
+                ForeColor = Color.FromArgb(226, 232, 240),
+                Location = new Point(214, 10),
                 AutoSize = true,
                 Cursor = Cursors.Hand
             };
@@ -1926,42 +2035,81 @@ namespace AIQuotaTray
                 AutoSize = true,
                 Cursor = Cursors.Hand
             };
-            var lblInt = new Label
-            {
-                Text = "Yenileme sıklığı:",
-                ForeColor = Color.FromArgb(148, 163, 184),
-                Location = new Point(12, 58),
-                AutoSize = true
-            };
+
+            var lblInt = new Label { Text = "Yenileme:", ForeColor = Color.FromArgb(148, 163, 184), Location = new Point(12, 62), AutoSize = true };
             _cmbInterval = new ComboBox
             {
-                DropDownStyle = ComboBoxStyle.DropDownList,
-                Location = new Point(118, 54),
-                Size = new Size(92, 22),
-                BackColor = Color.FromArgb(36, 42, 58),
-                ForeColor = Color.White,
-                FlatStyle = FlatStyle.Flat
+                DropDownStyle = ComboBoxStyle.DropDownList, Location = new Point(78, 58), Size = new Size(80, 22),
+                BackColor = Color.FromArgb(36, 42, 58), ForeColor = Color.White, FlatStyle = FlatStyle.Flat
             };
             _cmbInterval.Items.AddRange(new object[] { "1 dk", "2 dk", "5 dk", "10 dk" });
             int idx = _cmbInterval.Items.IndexOf(ProviderPrefs.RefreshMinutes + " dk");
             _cmbInterval.SelectedIndex = idx >= 0 ? idx : 1;
 
-            _chkShowPill.CheckedChanged += (s, e) => { ProviderPrefs.ShowPill = _chkShowPill.Checked; ProviderPrefs.Save(); if (_onDone != null) _onDone(); };
-            _chkStartup.CheckedChanged  += (s, e) => { ProviderPrefs.SetStartup(_chkStartup.Checked); };
+            var lblMode = new Label { Text = "Şerit Modu:", ForeColor = Color.FromArgb(148, 163, 184), Location = new Point(182, 62), AutoSize = true };
+            _cmbPillMode = new ComboBox
+            {
+                DropDownStyle = ComboBoxStyle.DropDownList, Location = new Point(256, 58), Size = new Size(148, 22),
+                BackColor = Color.FromArgb(36, 42, 58), ForeColor = Color.White, FlatStyle = FlatStyle.Flat
+            };
+            _cmbPillMode.Items.AddRange(new object[] { "5s / 7g", "Sadece 5s", "Sadece 7g" });
+            _cmbPillMode.SelectedIndex = Math.Max(0, Math.Min(2, ProviderPrefs.PillMode));
+
+            var lblOp = new Label { Text = "Saydamlık:", ForeColor = Color.FromArgb(148, 163, 184), Location = new Point(12, 92), AutoSize = true };
+            _cmbOpacity = new ComboBox
+            {
+                DropDownStyle = ComboBoxStyle.DropDownList, Location = new Point(78, 88), Size = new Size(80, 22),
+                BackColor = Color.FromArgb(36, 42, 58), ForeColor = Color.White, FlatStyle = FlatStyle.Flat
+            };
+            _cmbOpacity.Items.AddRange(new object[] { "100%", "90%", "80%", "70%" });
+            int opIdx = _cmbOpacity.Items.IndexOf(ProviderPrefs.PillOpacity + "%");
+            _cmbOpacity.SelectedIndex = opIdx >= 0 ? opIdx : 0;
+
+            var lblScr = new Label { Text = "Ekran:", ForeColor = Color.FromArgb(148, 163, 184), Location = new Point(182, 92), AutoSize = true };
+            _cmbScreen = new ComboBox
+            {
+                DropDownStyle = ComboBoxStyle.DropDownList, Location = new Point(256, 88), Size = new Size(148, 22),
+                BackColor = Color.FromArgb(36, 42, 58), ForeColor = Color.White, FlatStyle = FlatStyle.Flat
+            };
+            var screens = Screen.AllScreens;
+            for (int i = 0; i < screens.Length; i++)
+                _cmbScreen.Items.Add("Ekran " + (i + 1) + (screens[i].Primary ? " (Ana)" : ""));
+            _cmbScreen.SelectedIndex = (ProviderPrefs.PillScreenIndex >= 0 && ProviderPrefs.PillScreenIndex < _cmbScreen.Items.Count) ? ProviderPrefs.PillScreenIndex : 0;
+
+            var lblSnap = new Label { Text = "Konum:", ForeColor = Color.FromArgb(148, 163, 184), Location = new Point(12, 123), AutoSize = true };
+            var btnSnapL = new Button { Text = "Sol", Location = new Point(78, 118), Size = new Size(64, 24), FlatStyle = FlatStyle.Flat, BackColor = Color.FromArgb(46, 54, 72), ForeColor = Color.White, Cursor = Cursors.Hand };
+            var btnSnapC = new Button { Text = "Orta", Location = new Point(148, 118), Size = new Size(64, 24), FlatStyle = FlatStyle.Flat, BackColor = Color.FromArgb(46, 54, 72), ForeColor = Color.White, Cursor = Cursors.Hand };
+            var btnSnapR = new Button { Text = "Sağ", Location = new Point(218, 118), Size = new Size(64, 24), FlatStyle = FlatStyle.Flat, BackColor = Color.FromArgb(46, 54, 72), ForeColor = Color.White, Cursor = Cursors.Hand };
+            btnSnapL.FlatAppearance.BorderSize = 0; btnSnapC.FlatAppearance.BorderSize = 0; btnSnapR.FlatAppearance.BorderSize = 0;
+            btnSnapL.Click += (s, e) => { if (_onSnap != null) _onSnap("left"); };
+            btnSnapC.Click += (s, e) => { if (_onSnap != null) _onSnap("center"); };
+            btnSnapR.Click += (s, e) => { if (_onSnap != null) _onSnap("right"); };
+
+            _chkShowPill.CheckedChanged  += (s, e) => { ProviderPrefs.ShowPill = _chkShowPill.Checked; ProviderPrefs.Save(); if (_onDone != null) _onDone(); };
+            _chkLowAlerts.CheckedChanged += (s, e) => { ProviderPrefs.LowQuotaAlerts = _chkLowAlerts.Checked; ProviderPrefs.Save(); };
+            _chkStartup.CheckedChanged   += (s, e) => { ProviderPrefs.SetStartup(_chkStartup.Checked); };
             _cmbInterval.SelectedIndexChanged += (s, e) =>
             {
                 string sel = (_cmbInterval.SelectedItem ?? "2 dk").ToString().Replace(" dk", "");
                 int mins;
                 if (int.TryParse(sel, out mins)) { ProviderPrefs.RefreshMinutes = mins; ProviderPrefs.Save(); if (_onDone != null) _onDone(); }
             };
+            _cmbPillMode.SelectedIndexChanged += (s, e) => { ProviderPrefs.PillMode = _cmbPillMode.SelectedIndex; ProviderPrefs.Save(); if (_onDone != null) _onDone(); };
+            _cmbOpacity.SelectedIndexChanged  += (s, e) =>
+            {
+                string sel = (_cmbOpacity.SelectedItem ?? "100%").ToString().Replace("%", "");
+                int op;
+                if (int.TryParse(sel, out op)) { ProviderPrefs.PillOpacity = op; ProviderPrefs.Save(); if (_onDone != null) _onDone(); }
+            };
+            _cmbScreen.SelectedIndexChanged += (s, e) => { ProviderPrefs.PillScreenIndex = _cmbScreen.SelectedIndex; ProviderPrefs.Save(); if (_onDone != null) _onDone(); };
 
-            genPanel.Controls.AddRange(new Control[] { _chkShowPill, _chkStartup, lblInt, _cmbInterval });
+            genPanel.Controls.AddRange(new Control[] { _chkShowPill, _chkLowAlerts, _chkStartup, lblInt, _cmbInterval, lblMode, _cmbPillMode, lblOp, _cmbOpacity, lblScr, _cmbScreen, lblSnap, btnSnapL, btnSnapC, btnSnapR });
             Controls.Add(genPanel);
 
             var btnRefresh = new Button
             {
                 Text = "Kaydet & Yenile",
-                Location = new Point(18, 438),
+                Location = new Point(18, 508),
                 Size = new Size(150, 32),
                 FlatStyle = FlatStyle.Flat,
                 BackColor = Color.FromArgb(37, 99, 235),
@@ -1974,7 +2122,7 @@ namespace AIQuotaTray
             var btnUpdate = new Button
             {
                 Text = "Güncelleme (v" + AppUpdater.CurrentVersion + ")",
-                Location = new Point(176, 438),
+                Location = new Point(176, 508),
                 Size = new Size(162, 32),
                 FlatStyle = FlatStyle.Flat,
                 BackColor = Color.FromArgb(46, 54, 72),
@@ -1987,7 +2135,7 @@ namespace AIQuotaTray
             var btnClose = new Button
             {
                 Text = "Kapat",
-                Location = new Point(346, 438),
+                Location = new Point(346, 508),
                 Size = new Size(92, 32),
                 FlatStyle = FlatStyle.Flat,
                 BackColor = Color.FromArgb(40, 46, 61),
@@ -2190,7 +2338,7 @@ namespace AIQuotaTray
 
     static class AppUpdater
     {
-        public const string CurrentVersion = "1.0.1";
+        public const string CurrentVersion = "1.0.2";
         const string Repo = "EczaciBey/ai-quota-tray";
         static string _notifiedVersion = "";
 
@@ -2408,7 +2556,7 @@ namespace AIQuotaTray
         {
             if (_setup == null || _setup.IsDisposed)
             {
-                _setup = new SetupForm(() => ApplyProviderChange());
+                _setup = new SetupForm(() => ApplyProviderChange(), pos => _pill.SnapTo(pos));
                 _setup.Show();
             }
             else
@@ -2461,6 +2609,21 @@ namespace AIQuotaTray
         static string TrimTip(string s)
         {
             return s.Length > 63 ? s.Substring(0, 63) : s;
+        }
+
+        readonly HashSet<string> _lowAlerted = new HashSet<string>();
+
+        void CheckLowQuota(string key, string label, bool ok, int? left)
+        {
+            if (!ProviderPrefs.LowQuotaAlerts || !ok || !left.HasValue) return;
+            if (left.Value >= 25) { _lowAlerted.Remove(key); return; }
+            if (left.Value < 20 && !_lowAlerted.Contains(key) && !WinCred.IsForegroundFullscreen())
+            {
+                _lowAlerted.Add(key);
+                _tray.ShowBalloonTip(7000, "Düşük Kota Uyarısı",
+                    label + " kotan %" + left.Value + " seviyesine düştü.",
+                    ToolTipIcon.Warning);
+            }
         }
 
         void CheckEarlyReset(string providerName, bool ok, int? prevLeft, string prevResetAt, int? newLeft)
@@ -2530,6 +2693,11 @@ namespace AIQuotaTray
                     if (uC) CheckEarlyReset("Claude", res.ClaudeOk, prev.ClaudeWeeklyLeft, prev.ClaudeWeeklyResetAt, res.ClaudeWeeklyLeft);
                     if (uG) CheckEarlyReset("Gemini", res.GeminiOk, prev.GeminiWeeklyLeft, prev.GeminiWeeklyResetAt, res.GeminiWeeklyLeft);
                     if (uX) CheckEarlyReset("Codex",  res.CodexOk,  prev.CodexSecondaryLeft, prev.CodexSecondaryResetAt, res.CodexSecondaryLeft);
+
+                    // One-shot low quota alerts (<20%, reset at >=25%, silent in fullscreen)
+                    if (uC) { CheckLowQuota("c5", "Claude (5s)", res.ClaudeOk, res.ClaudeSessionLeft); CheckLowQuota("c7", "Claude (7g)", res.ClaudeOk, res.ClaudeWeeklyLeft); }
+                    if (uG) { CheckLowQuota("g5", "Gemini (5s)", res.GeminiOk, res.GeminiSessionLeft); CheckLowQuota("g7", "Gemini (7g)", res.GeminiOk, res.GeminiWeeklyLeft); }
+                    if (uX) { CheckLowQuota("x5", "Codex (5s)",  res.CodexOk,  res.CodexPrimaryLeft);  CheckLowQuota("x7", "Codex (7g)",  res.CodexOk,  res.CodexSecondaryLeft); }
                 }));
             });
         }
