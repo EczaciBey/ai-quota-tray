@@ -16,12 +16,12 @@ namespace AIQuotaSetup
 {
     static class AppInfo
     {
-        public const string Version = "1.0.5";
+        public const string Version = "1.0.6";
         public const string Repo = "EczaciBey/ai-quota-tray";
         public const string DefaultNotes =
-            "• Haftalık yüzde artık dinamik renkli (<%20 kırmızı, <%50 sarı).\n" +
-            "• Şeridin altına haftalık tempo barı ve beyaz zaman çentiği eklendi.\n" +
-            "• Ayarlar'a serbest yazı boyutu seçimi (7–24 pt) eklendi.";
+            "• Şerit yüksekliği artık Windows görev çubuğu yüksekliğini aşmaz.\n" +
+            "• Açılan detay paneli ve Ayarlar penceresi de yazı boyutuna göre ölçeklenir.\n" +
+            "• Claude hız sınırında (429) tempo barı ve sıfırlanma saati korunur.";
 
         public static string InstallDir
         {

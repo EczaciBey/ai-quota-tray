@@ -363,6 +363,7 @@ namespace AIQuotaTray
             {
                 res.ClaudeWeeklyLeft = _lastGood.ClaudeWeeklyLeft;
                 res.ClaudeWeeklyReset = _lastGood.ClaudeWeeklyReset;
+                res.ClaudeWeeklyResetAt = _lastGood.ClaudeWeeklyResetAt;
             }
             if (!res.ClaudeResetCredits.HasValue && _lastGood.ClaudeResetCredits.HasValue)
             {
@@ -383,6 +384,7 @@ namespace AIQuotaTray
             {
                 res.GeminiWeeklyLeft = _lastGood.GeminiWeeklyLeft;
                 res.GeminiWeeklyReset = _lastGood.GeminiWeeklyReset;
+                res.GeminiWeeklyResetAt = _lastGood.GeminiWeeklyResetAt;
             }
         }
 
@@ -399,6 +401,7 @@ namespace AIQuotaTray
             {
                 res.CodexSecondaryLeft = _lastGood.CodexSecondaryLeft;
                 res.CodexSecondaryReset = _lastGood.CodexSecondaryReset;
+                res.CodexSecondaryResetAt = _lastGood.CodexSecondaryResetAt;
                 res.CodexSecondaryLabel = _lastGood.CodexSecondaryLabel;
             }
             if (!res.CodexResetCredits.HasValue && _lastGood.CodexResetCredits.HasValue)
@@ -1239,6 +1242,13 @@ namespace AIQuotaTray
         Rectangle _refreshRect;
         Rectangle _setupRect;
         Rectangle _agToggleRect;
+        const int BaseW = 328;
+        int _baseH = 382;
+
+        static float PopupScale()
+        {
+            return Math.Max(1.0f, Math.Min(1.6f, ProviderPrefs.PillFontSize / 10.0f));
+        }
 
         public PopupForm(Action onRefresh, Action onOpenSetup)
         {
@@ -1248,23 +1258,26 @@ namespace AIQuotaTray
             ShowInTaskbar = false;
             TopMost = true;
             StartPosition = FormStartPosition.Manual;
-            Size = new Size(328, 382);
+            float sc = PopupScale();
+            Size = new Size((int)Math.Round(BaseW * sc), (int)Math.Round(_baseH * sc));
             BackColor = Color.FromArgb(20, 23, 31);
             DoubleBuffered = true;
 
             Deactivate += (s, e) => Hide();
             MouseClick += (s, e) =>
             {
-                if (_refreshRect.Contains(e.Location) && _onRefresh != null)
+                float s2 = PopupScale();
+                var pt = new Point((int)(e.X / s2), (int)(e.Y / s2));
+                if (_refreshRect.Contains(pt) && _onRefresh != null)
                 {
                     _onRefresh();
                 }
-                else if (_setupRect.Contains(e.Location) && _onOpenSetup != null)
+                else if (_setupRect.Contains(pt) && _onOpenSetup != null)
                 {
                     Hide();
                     _onOpenSetup();
                 }
-                else if (_agToggleRect.Contains(e.Location))
+                else if (_agToggleRect.Contains(pt))
                 {
                     _agExpanded = !_agExpanded;
                     UpdateHeightAndReposition();
@@ -1273,7 +1286,9 @@ namespace AIQuotaTray
             };
             MouseMove += (s, e) =>
             {
-                Cursor = (_refreshRect.Contains(e.Location) || _setupRect.Contains(e.Location) || _agToggleRect.Contains(e.Location))
+                float s2 = PopupScale();
+                var pt = new Point((int)(e.X / s2), (int)(e.Y / s2));
+                Cursor = (_refreshRect.Contains(pt) || _setupRect.Contains(pt) || _agToggleRect.Contains(pt))
                     ? Cursors.Hand : Cursors.Default;
             };
         }
@@ -1287,13 +1302,16 @@ namespace AIQuotaTray
             if (ProviderPrefs.EnableCodex)  { cardsH += 120; count++; }
             if (count == 0) cardsH = 60;
             else cardsH += (count - 1) * 8;
-            int targetH = 40 + cardsH + 30;
-            if (Height != targetH)
+            _baseH = 40 + cardsH + 30;
+            float sc = PopupScale();
+            int targetW = (int)Math.Round(BaseW * sc);
+            int targetH = (int)Math.Round(_baseH * sc);
+            if (Width != targetW || Height != targetH)
             {
-                Height = targetH;
+                Size = new Size(targetW, targetH);
                 if (Visible)
                 {
-                    var wa = Screen.PrimaryScreen.WorkingArea;
+                    var wa = ProviderPrefs.GetTargetScreen().WorkingArea;
                     int x = Math.Max(wa.Left + 8, Math.Min(Left, wa.Right - Width - 8));
                     Location = new Point(x, wa.Bottom - Height - 10);
                 }
@@ -1429,10 +1447,14 @@ namespace AIQuotaTray
             var g = e.Graphics;
             g.SmoothingMode = SmoothingMode.AntiAlias;
             g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
+            float sc = PopupScale();
+            g.ScaleTransform(sc, sc);
+            int w = BaseW;
+            int h = _baseH;
 
             // Outer border
             using (var pen = new Pen(Color.FromArgb(46, 52, 68), 1))
-                g.DrawRectangle(pen, 0, 0, Width - 1, Height - 1);
+                g.DrawRectangle(pen, 0, 0, w - 1, h - 1);
 
             // Header
             using (var bDot = new SolidBrush(Color.FromArgb(56, 189, 248)))
@@ -1442,8 +1464,8 @@ namespace AIQuotaTray
                 g.DrawString("AI Quota", fHead, bWhite, 28, 10);
 
             // Settings & Refresh buttons
-            _setupRect = new Rectangle(Width - 138, 9, 60, 22);
-            _refreshRect = new Rectangle(Width - 72, 9, 58, 22);
+            _setupRect = new Rectangle(w - 138, 9, 60, 22);
+            _refreshRect = new Rectangle(w - 72, 9, 58, 22);
             using (var bBtn = new SolidBrush(Color.FromArgb(30, 35, 48)))
             using (var fBtn = new Font("Segoe UI", 8f))
             using (var bTxt = new SolidBrush(Color.FromArgb(148, 163, 184)))
@@ -1467,7 +1489,7 @@ namespace AIQuotaTray
             // Card 1: Claude
             if (ProviderPrefs.EnableClaude)
             {
-                var claudeRect = new Rectangle(12, curY, Width - 24, 120);
+                var claudeRect = new Rectangle(12, curY, w - 24, 120);
                 using (var bBg = new SolidBrush(Color.FromArgb(27, 31, 43)))
                 using (var pBd = new Pen(Color.FromArgb(40, 46, 61), 1))
                 {
@@ -1517,7 +1539,7 @@ namespace AIQuotaTray
             if (ProviderPrefs.EnableGemini)
             {
                 int gemCardH = _agExpanded ? 168 : 98;
-                var gemRect = new Rectangle(12, curY, Width - 24, gemCardH);
+                var gemRect = new Rectangle(12, curY, w - 24, gemCardH);
                 using (var bBg = new SolidBrush(Color.FromArgb(27, 31, 43)))
                 using (var pBd = new Pen(Color.FromArgb(40, 46, 61), 1))
                 {
@@ -1584,7 +1606,7 @@ namespace AIQuotaTray
             // Card 3: Codex
             if (ProviderPrefs.EnableCodex)
             {
-                var codexRect = new Rectangle(12, curY, Width - 24, 120);
+                var codexRect = new Rectangle(12, curY, w - 24, 120);
                 using (var bBg = new SolidBrush(Color.FromArgb(27, 31, 43)))
                 using (var pBd = new Pen(Color.FromArgb(40, 46, 61), 1))
                 {
@@ -1648,10 +1670,10 @@ namespace AIQuotaTray
             using (var fFoot = new Font("Segoe UI", 7.8f))
             using (var bFoot = new SolidBrush(Color.FromArgb(100, 116, 139)))
             {
-                g.DrawString("Son güncelleme: " + _data.UpdatedAt.ToString("HH:mm:ss"), fFoot, bFoot, 14, Height - 22);
+                g.DrawString("Son güncelleme: " + _data.UpdatedAt.ToString("HH:mm:ss"), fFoot, bFoot, 14, h - 22);
                 string right = ProviderPrefs.RefreshMinutes + " dk otomatik";
                 var sz = g.MeasureString(right, fFoot);
-                g.DrawString(right, fFoot, bFoot, Width - sz.Width - 14, Height - 22);
+                g.DrawString(right, fFoot, bFoot, w - sz.Width - 14, h - 22);
             }
         }
 
@@ -1843,7 +1865,11 @@ namespace AIQuotaTray
         {
             Opacity = Math.Max(0.6, Math.Min(1.0, ProviderPrefs.PillOpacity / 100.0));
             float sc = ScaleFactor();
-            int targetH = Math.Max(28, (int)Math.Round(34 * sc));
+            var target = ProviderPrefs.GetTargetScreen();
+            int tbHeight = target.Bounds.Bottom - target.WorkingArea.Bottom;
+            if (tbHeight < 30) tbHeight = 48;
+            // Cap height so the pill never overflows the Windows taskbar
+            int targetH = Math.Min(tbHeight - 4, Math.Max(28, (int)Math.Round(34 * sc)));
             int cnt = ProviderPrefs.EnabledCount();
             int sw = SegmentWidth();
             int targetW = cnt == 0 ? (int)Math.Round(116 * sc) : (cnt * sw + 4);
@@ -1885,6 +1911,11 @@ namespace AIQuotaTray
                 g.DrawRectangle(pen, 0, 0, Width - 1, Height - 1);
 
             float fSz = Math.Max(7, Math.Min(24, ProviderPrefs.PillFontSize));
+            var tgt = ProviderPrefs.GetTargetScreen();
+            int tbH = tgt.Bounds.Bottom - tgt.WorkingArea.Bottom;
+            if (tbH < 30) tbH = 48;
+            float maxFontForBar = Math.Max(8f, (tbH - 12) * 0.52f);
+            if (fSz > maxFontForBar) fSz = maxFontForBar;
             float fSubSz = Math.Max(6.5f, fSz * 0.84f);
             using (var fMain = new Font("Segoe UI Semibold", fSz))
             using (var fSub = new Font("Segoe UI", fSubSz))
@@ -2043,7 +2074,9 @@ namespace AIQuotaTray
             StartPosition = FormStartPosition.CenterScreen;
             BackColor = Color.FromArgb(20, 23, 31);
             ForeColor = Color.FromArgb(241, 245, 249);
-            Font = new Font("Segoe UI", 9f);
+            float uiFont = Math.Max(9f, Math.Min(11.5f, ProviderPrefs.PillFontSize * 0.9f));
+            AutoScaleMode = AutoScaleMode.Font;
+            Font = new Font("Segoe UI", uiFont);
             TopMost = true;
 
             var title = new Label
@@ -2429,7 +2462,7 @@ namespace AIQuotaTray
 
     static class AppUpdater
     {
-        public const string CurrentVersion = "1.0.5";
+        public const string CurrentVersion = "1.0.6";
         const string Repo = "EczaciBey/ai-quota-tray";
         static string _notifiedVersion = "";
 
