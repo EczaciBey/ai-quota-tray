@@ -16,10 +16,10 @@ namespace AIQuotaSetup
 {
     static class AppInfo
     {
-        public const string Version = "1.0.8";
+        public const string Version = "1.0.9";
         public const string Repo = "EczaciBey/ai-quota-tray";
         public const string DefaultNotes =
-            "• Claude banked reset (cedar_ember) algılama düzeltildi: doğru User-Agent (claude-cli) ve resets_left alanı kullanılıyor.";
+            "• Neon hata taraması sonrası 15 kararlılık ve kaynak sızıntısı düzeltmesi (agy timeout deadlock, HTTP bağlantı havuzu, BeginInvoke güvenliği, bildirim kuyruğu, GDI/timer temizliği, görev çubuğu taşma/kayma düzeltmeleri).";
 
         public static string InstallDir
         {
@@ -177,7 +177,9 @@ namespace AIQuotaSetup
             };
             btnOk.FlatAppearance.BorderSize = 0;
             bool installOk = false;
+            bool installing = false;
             btnOk.Click += (s, e) => Close();
+            FormClosing += (s, e) => { if (installing) e.Cancel = true; };
             FormClosed += (s, e) =>
             {
                 if (installOk)
@@ -196,29 +198,58 @@ namespace AIQuotaSetup
 
             Shown += (s, e) =>
             {
+                installing = true;
                 Task.Run(() =>
                 {
                     try
                     {
                         CoreInstaller.CopyBinaries();
                         installOk = true;
-                        string notes = CoreInstaller.FetchReleaseNotes().Replace("\r\n", "\n").Replace("\n", "\r\n");
-                        BeginInvoke((Action)(() =>
+                        installing = false;
+                        if (!IsDisposed && IsHandleCreated)
                         {
-                            notesBox.Text = notes;
-                            statusLbl.Text = "Ayarlarınız korundu. Başlatmak için Tamam'a basın.";
-                            statusLbl.ForeColor = Color.FromArgb(34, 197, 94);
-                            btnOk.Enabled = true;
-                        }));
+                            try
+                            {
+                                BeginInvoke((Action)(() =>
+                                {
+                                    if (IsDisposed) return;
+                                    statusLbl.Text = "Ayarlarınız korundu. Başlatmak için Tamam'a basın.";
+                                    statusLbl.ForeColor = Color.FromArgb(34, 197, 94);
+                                    btnOk.Enabled = true;
+                                }));
+                            }
+                            catch { }
+                        }
+                        string notes = CoreInstaller.FetchReleaseNotes().Replace("\r\n", "\n").Replace("\n", "\r\n");
+                        if (!IsDisposed && IsHandleCreated)
+                        {
+                            try
+                            {
+                                BeginInvoke((Action)(() =>
+                                {
+                                    if (!IsDisposed) notesBox.Text = notes;
+                                }));
+                            }
+                            catch { }
+                        }
                     }
                     catch (Exception ex)
                     {
-                        BeginInvoke((Action)(() =>
+                        installing = false;
+                        if (!IsDisposed && IsHandleCreated)
                         {
-                            statusLbl.Text = "Hata: " + ex.Message;
-                            statusLbl.ForeColor = Color.FromArgb(248, 113, 113);
-                            btnOk.Enabled = true;
-                        }));
+                            try
+                            {
+                                BeginInvoke((Action)(() =>
+                                {
+                                    if (IsDisposed) return;
+                                    statusLbl.Text = "Hata: " + ex.Message;
+                                    statusLbl.ForeColor = Color.FromArgb(248, 113, 113);
+                                    btnOk.Enabled = true;
+                                }));
+                            }
+                            catch { }
+                        }
                     }
                 });
             };
@@ -387,6 +418,7 @@ namespace AIQuotaSetup
                 using (var runKey = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Run", true))
                     if (runKey != null) runKey.DeleteValue("AIQuotaTray", false);
                 Registry.CurrentUser.DeleteSubKeyTree(@"Software\Microsoft\Windows\CurrentVersion\Uninstall\AIQuota", false);
+                Registry.CurrentUser.DeleteSubKeyTree(@"Software\AIQuotaTray", false);
 
                 string desk = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), "AI Quota.lnk");
                 if (File.Exists(desk)) File.Delete(desk);
@@ -400,15 +432,16 @@ namespace AIQuotaSetup
                 string cache = Path.Combine(AppInfo.InstallDir, "cache.json");
                 if (File.Exists(cache)) File.Delete(cache);
 
+                MessageBox.Show("AI Quota başarıyla kaldırıldı.", "AI Quota", MessageBoxButtons.OK, MessageBoxIcon.Information);
+
                 Process.Start(new ProcessStartInfo
                 {
                     FileName = "cmd.exe",
-                    Arguments = "/c timeout /t 2 /nobreak >nul & rmdir /s /q \"" + AppInfo.InstallDir + "\"",
+                    Arguments = "/c ping -n 3 127.0.0.1 >nul & rmdir /s /q \"" + AppInfo.InstallDir + "\"",
+                    UseShellExecute = false,
                     WindowStyle = ProcessWindowStyle.Hidden,
                     CreateNoWindow = true
                 });
-
-                MessageBox.Show("AI Quota başarıyla kaldırıldı.", "AI Quota", MessageBoxButtons.OK, MessageBoxIcon.Information);
             }
             catch (Exception ex)
             {

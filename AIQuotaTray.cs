@@ -116,6 +116,7 @@ namespace AIQuotaTray
             try
             {
                 var c = (CREDENTIAL)Marshal.PtrToStructure(ptr, typeof(CREDENTIAL));
+                if (c.CredentialBlob == IntPtr.Zero || c.CredentialBlobSize == 0) return null;
                 byte[] b = new byte[c.CredentialBlobSize];
                 Marshal.Copy(c.CredentialBlob, b, 0, (int)c.CredentialBlobSize);
                 return b;
@@ -376,7 +377,10 @@ namespace AIQuotaTray
                     { "CodexResetCredits", r.CodexResetCredits },
                     { "CodexResetExpiry", r.CodexResetExpiry }
                 };
-                File.WriteAllText(CachePath, Json.Serialize(d), new UTF8Encoding(false));
+                string tmp = CachePath + ".tmp";
+                File.WriteAllText(tmp, Json.Serialize(d), new UTF8Encoding(false));
+                File.Copy(tmp, CachePath, true);
+                File.Delete(tmp);
             }
             catch { }
         }
@@ -384,6 +388,7 @@ namespace AIQuotaTray
         static void ApplyClaudeCache(QuotaResult res)
         {
             if (_lastGood == null) return;
+            if (!string.IsNullOrEmpty(_lastGood.ClaudePlan)) res.ClaudePlan = _lastGood.ClaudePlan;
             if (!res.ClaudeSessionLeft.HasValue && _lastGood.ClaudeSessionLeft.HasValue)
             {
                 res.ClaudeSessionLeft = _lastGood.ClaudeSessionLeft;
@@ -392,8 +397,9 @@ namespace AIQuotaTray
             if (!res.ClaudeWeeklyLeft.HasValue && _lastGood.ClaudeWeeklyLeft.HasValue)
             {
                 res.ClaudeWeeklyLeft = _lastGood.ClaudeWeeklyLeft;
-                res.ClaudeWeeklyReset = _lastGood.ClaudeWeeklyReset;
                 res.ClaudeWeeklyResetAt = _lastGood.ClaudeWeeklyResetAt;
+                res.ClaudeWeeklyReset = !string.IsNullOrWhiteSpace(_lastGood.ClaudeWeeklyResetAt)
+                    ? FormatReset(_lastGood.ClaudeWeeklyResetAt) : _lastGood.ClaudeWeeklyReset;
             }
             if (!res.ClaudeResetCredits.HasValue && _lastGood.ClaudeResetCredits.HasValue)
             {
@@ -405,6 +411,7 @@ namespace AIQuotaTray
         static void ApplyGeminiCache(QuotaResult res)
         {
             if (_lastGood == null) return;
+            if (!string.IsNullOrEmpty(_lastGood.GeminiPlan)) res.GeminiPlan = _lastGood.GeminiPlan;
             if (!res.GeminiSessionLeft.HasValue && _lastGood.GeminiSessionLeft.HasValue)
             {
                 res.GeminiSessionLeft = _lastGood.GeminiSessionLeft;
@@ -413,14 +420,26 @@ namespace AIQuotaTray
             if (!res.GeminiWeeklyLeft.HasValue && _lastGood.GeminiWeeklyLeft.HasValue)
             {
                 res.GeminiWeeklyLeft = _lastGood.GeminiWeeklyLeft;
-                res.GeminiWeeklyReset = _lastGood.GeminiWeeklyReset;
                 res.GeminiWeeklyResetAt = _lastGood.GeminiWeeklyResetAt;
+                res.GeminiWeeklyReset = !string.IsNullOrWhiteSpace(_lastGood.GeminiWeeklyResetAt)
+                    ? FormatReset(_lastGood.GeminiWeeklyResetAt) : _lastGood.GeminiWeeklyReset;
+            }
+            if (!res.AgSessionLeft.HasValue && _lastGood.AgSessionLeft.HasValue)
+            {
+                res.AgSessionLeft = _lastGood.AgSessionLeft;
+                res.AgSessionReset = _lastGood.AgSessionReset;
+            }
+            if (!res.AgWeeklyLeft.HasValue && _lastGood.AgWeeklyLeft.HasValue)
+            {
+                res.AgWeeklyLeft = _lastGood.AgWeeklyLeft;
+                res.AgWeeklyReset = _lastGood.AgWeeklyReset;
             }
         }
 
         static void ApplyCodexCache(QuotaResult res)
         {
             if (_lastGood == null) return;
+            if (!string.IsNullOrEmpty(_lastGood.CodexPlan)) res.CodexPlan = _lastGood.CodexPlan;
             if (!res.CodexPrimaryLeft.HasValue && _lastGood.CodexPrimaryLeft.HasValue)
             {
                 res.CodexPrimaryLeft = _lastGood.CodexPrimaryLeft;
@@ -430,8 +449,9 @@ namespace AIQuotaTray
             if (!res.CodexSecondaryLeft.HasValue && _lastGood.CodexSecondaryLeft.HasValue)
             {
                 res.CodexSecondaryLeft = _lastGood.CodexSecondaryLeft;
-                res.CodexSecondaryReset = _lastGood.CodexSecondaryReset;
                 res.CodexSecondaryResetAt = _lastGood.CodexSecondaryResetAt;
+                res.CodexSecondaryReset = !string.IsNullOrWhiteSpace(_lastGood.CodexSecondaryResetAt)
+                    ? FormatReset(_lastGood.CodexSecondaryResetAt) : _lastGood.CodexSecondaryReset;
                 res.CodexSecondaryLabel = _lastGood.CodexSecondaryLabel;
             }
             if (!res.CodexResetCredits.HasValue && _lastGood.CodexResetCredits.HasValue)
@@ -635,10 +655,14 @@ namespace AIQuotaTray
                 root["tokens"] = tokens;
                 root["last_refresh"] = DateTime.UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ");
 
-                string tmp = authPath + ".tmp";
-                File.WriteAllText(tmp, Json.Serialize(root), new UTF8Encoding(false));
-                File.Copy(tmp, authPath, true);
-                File.Delete(tmp);
+                try
+                {
+                    string tmp = authPath + ".tmp";
+                    File.WriteAllText(tmp, Json.Serialize(root), new UTF8Encoding(false));
+                    File.Copy(tmp, authPath, true);
+                    File.Delete(tmp);
+                }
+                catch { }
                 return newAccess;
             }
             catch
@@ -689,11 +713,13 @@ namespace AIQuotaTray
                     }
                     catch (WebException wex)
                     {
-                        var hr = wex.Response as HttpWebResponse;
-                        if (attempt == 0 && hr != null && (hr.StatusCode == HttpStatusCode.Unauthorized || hr.StatusCode == HttpStatusCode.Forbidden))
+                        using (var hr = wex.Response as HttpWebResponse)
                         {
-                            string fresh = RefreshCodexToken(path, root, tokens);
-                            if (!string.IsNullOrEmpty(fresh)) { token = fresh; continue; }
+                            if (attempt == 0 && hr != null && (hr.StatusCode == HttpStatusCode.Unauthorized || hr.StatusCode == HttpStatusCode.Forbidden))
+                            {
+                                string fresh = RefreshCodexToken(path, root, tokens);
+                                if (!string.IsNullOrEmpty(fresh)) { token = fresh; continue; }
+                            }
                         }
                         throw;
                     }
@@ -788,23 +814,19 @@ namespace AIQuotaTray
         {
             _claudeBackoffUntil = DateTime.MinValue;
             _lastAgyRun = DateTime.MinValue;
+            _cachedGeminiToken = null;
+            _cachedGeminiExpiry = DateTime.MinValue;
+            _cachedGeminiRefreshKey = null;
         }
 
         static DateTime _lastAgyRun = DateTime.MinValue;
+        static string _cachedGeminiRefreshKey;
 
         static bool CopyGeminiFromCache(QuotaResult res)
         {
-            if (_lastGood == null || !_lastGood.GeminiSessionLeft.HasValue) return false;
-            res.GeminiSessionLeft = _lastGood.GeminiSessionLeft;
-            res.GeminiSessionReset = _lastGood.GeminiSessionReset;
-            res.GeminiWeeklyLeft = _lastGood.GeminiWeeklyLeft;
-            res.GeminiWeeklyReset = _lastGood.GeminiWeeklyReset;
-            res.GeminiWeeklyResetAt = _lastGood.GeminiWeeklyResetAt;
-            res.AgSessionLeft = _lastGood.AgSessionLeft;
-            res.AgSessionReset = _lastGood.AgSessionReset;
-            res.AgWeeklyLeft = _lastGood.AgWeeklyLeft;
-            res.AgWeeklyReset = _lastGood.AgWeeklyReset;
-            res.GeminiOk = true;
+            if (_lastGood == null || (!_lastGood.GeminiSessionLeft.HasValue && !_lastGood.GeminiWeeklyLeft.HasValue)) return false;
+            ApplyGeminiCache(res);
+            res.GeminiOk = false; // cached fallback, not a live check
             return true;
         }
 
@@ -847,17 +869,23 @@ namespace AIQuotaTray
                     oauth["expiresAt"] = newExpiresAt;
                     root["claudeAiOauth"] = oauth;
 
-                    string tmp = credPath + ".tmp";
-                    File.WriteAllText(tmp, Json.Serialize(root), new UTF8Encoding(false));
-                    File.Copy(tmp, credPath, true);
-                    File.Delete(tmp);
+                    try
+                    {
+                        string tmp = credPath + ".tmp";
+                        File.WriteAllText(tmp, Json.Serialize(root), new UTF8Encoding(false));
+                        File.Copy(tmp, credPath, true);
+                        File.Delete(tmp);
+                    }
+                    catch { }
                     _claudeBackoffUntil = DateTime.MinValue;
                     return newAccess;
                 }
                 catch (WebException wex)
                 {
-                    var hr = wex.Response as HttpWebResponse;
-                    if (hr != null && (int)hr.StatusCode == 429) saw429 = true;
+                    using (var hr = wex.Response as HttpWebResponse)
+                    {
+                        if (hr != null && (int)hr.StatusCode == 429) saw429 = true;
+                    }
                 }
                 catch { }
             }
@@ -948,22 +976,24 @@ namespace AIQuotaTray
                     }
                     catch (WebException wex)
                     {
-                        var hr = wex.Response as HttpWebResponse;
-                        if (hr != null && (int)hr.StatusCode == 429)
+                        using (var hr = wex.Response as HttpWebResponse)
                         {
-                            int waitSec = 180;
-                            string ra = hr.Headers["Retry-After"];
-                            int parsed;
-                            if (!string.IsNullOrEmpty(ra) && int.TryParse(ra, out parsed) && parsed > 0)
-                                waitSec = Math.Max(60, Math.Min(600, parsed));
-                            _claudeBackoffUntil = DateTime.UtcNow.AddSeconds(waitSec);
-                            res.ClaudeError = "Hız sınırı (bekleniyor)";
-                            return;
-                        }
-                        if (attempt == 0 && hr != null && (hr.StatusCode == HttpStatusCode.Unauthorized || hr.StatusCode == HttpStatusCode.Forbidden))
-                        {
-                            string fresh = RefreshClaudeToken(path, root, oauth);
-                            if (!string.IsNullOrEmpty(fresh)) { token = fresh; continue; }
+                            if (hr != null && (int)hr.StatusCode == 429)
+                            {
+                                int waitSec = 180;
+                                string ra = hr.Headers["Retry-After"];
+                                int parsed;
+                                if (!string.IsNullOrEmpty(ra) && int.TryParse(ra, out parsed) && parsed > 0)
+                                    waitSec = Math.Max(60, Math.Min(600, parsed));
+                                _claudeBackoffUntil = DateTime.UtcNow.AddSeconds(waitSec);
+                                res.ClaudeError = "Hız sınırı (bekleniyor)";
+                                return;
+                            }
+                            if (attempt == 0 && hr != null && (hr.StatusCode == HttpStatusCode.Unauthorized || hr.StatusCode == HttpStatusCode.Forbidden))
+                            {
+                                string fresh = RefreshClaudeToken(path, root, oauth);
+                                if (!string.IsNullOrEmpty(fresh)) { token = fresh; continue; }
+                            }
                         }
                         throw;
                     }
@@ -1020,8 +1050,13 @@ namespace AIQuotaTray
                     if (earliest.HasValue)
                         res.ClaudeResetExpiry = FormatDiff(earliest.Value.ToLocalTime() - DateTimeOffset.Now);
                 }
+                else
+                {
+                    res.ClaudeResetCredits = 0;
+                }
 
-                res.ClaudeOk = true;
+                res.ClaudeOk = res.ClaudeSessionLeft.HasValue || res.ClaudeWeeklyLeft.HasValue;
+                if (!res.ClaudeOk) res.ClaudeError = "Veri alınamadı";
             }
             catch
             {
@@ -1071,7 +1106,6 @@ namespace AIQuotaTray
                     return CopyGeminiFromCache(res);
                 string agy = FindAgyExe();
                 if (string.IsNullOrEmpty(agy)) return false;
-                _lastAgyRun = DateTime.UtcNow;
                 var psi = new ProcessStartInfo
                 {
                     FileName = agy,
@@ -1081,12 +1115,21 @@ namespace AIQuotaTray
                     UseShellExecute = false,
                     CreateNoWindow = true,
                     WindowStyle = ProcessWindowStyle.Hidden,
-                    StandardOutputEncoding = Encoding.UTF8
+                    StandardOutputEncoding = Encoding.UTF8,
+                    StandardErrorEncoding = Encoding.UTF8
                 };
                 using (var proc = Process.Start(psi))
                 {
-                    string outText = proc.StandardOutput.ReadToEnd();
-                    if (!proc.WaitForExit(10000)) { try { proc.Kill(); } catch { } return false; }
+                    var stdout = new StringBuilder();
+                    proc.OutputDataReceived += (s, ev) => { if (ev.Data != null) stdout.AppendLine(ev.Data); };
+                    proc.ErrorDataReceived += (s, ev) => { };
+                    proc.BeginOutputReadLine();
+                    proc.BeginErrorReadLine();
+                    bool exited = proc.WaitForExit(10000);
+                    _lastAgyRun = DateTime.UtcNow;
+                    if (!exited) { try { proc.Kill(); } catch { } return false; }
+                    proc.WaitForExit();
+                    string outText = stdout.ToString();
                     if (proc.ExitCode != 0 || string.IsNullOrWhiteSpace(outText)) return false;
                     foreach (string line in outText.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries))
                     {
@@ -1146,7 +1189,13 @@ namespace AIQuotaTray
                 string token = (GetVal(tokObj, "access_token") as string) ?? (GetVal(obj, "access_token") as string);
                 string refreshTok = (GetVal(tokObj, "refresh_token") as string) ?? (GetVal(obj, "refresh_token") as string);
 
-                // Use cached refreshed token if still valid
+                // Use cached refreshed token only if refresh token matches the current WinCred login
+                if (_cachedGeminiRefreshKey != refreshTok)
+                {
+                    _cachedGeminiToken = null;
+                    _cachedGeminiExpiry = DateTime.MinValue;
+                    _cachedGeminiRefreshKey = refreshTok;
+                }
                 if (!string.IsNullOrEmpty(_cachedGeminiToken) && DateTime.UtcNow < _cachedGeminiExpiry)
                 {
                     token = _cachedGeminiToken;
@@ -1191,11 +1240,15 @@ namespace AIQuotaTray
                     }
                     catch (WebException wex)
                     {
-                        var hr = wex.Response as HttpWebResponse;
-                        if (attempt == 0 && hr != null && (hr.StatusCode == HttpStatusCode.Unauthorized || hr.StatusCode == HttpStatusCode.Forbidden))
+                        using (var hr = wex.Response as HttpWebResponse)
                         {
-                            string fresh = RefreshGoogleToken(refreshTok);
-                            if (!string.IsNullOrEmpty(fresh)) { token = fresh; continue; }
+                            if (attempt == 0 && hr != null && (hr.StatusCode == HttpStatusCode.Unauthorized || hr.StatusCode == HttpStatusCode.Forbidden))
+                            {
+                                _cachedGeminiToken = null;
+                                _cachedGeminiExpiry = DateTime.MinValue;
+                                string fresh = RefreshGoogleToken(refreshTok);
+                                if (!string.IsNullOrEmpty(fresh)) { token = fresh; continue; }
+                            }
                         }
                         throw;
                     }
@@ -1274,7 +1327,7 @@ namespace AIQuotaTray
                     catch { }
                 }
 
-                res.GeminiOk = res.GeminiSessionLeft.HasValue || res.AgWeeklyLeft.HasValue;
+                res.GeminiOk = res.GeminiSessionLeft.HasValue || res.GeminiWeeklyLeft.HasValue || res.AgSessionLeft.HasValue || res.AgWeeklyLeft.HasValue;
                 if (!res.GeminiOk) res.GeminiError = "Veri alınamadı";
             }
             catch
@@ -1425,6 +1478,8 @@ namespace AIQuotaTray
         Rectangle _closeRect;
         System.Windows.Forms.Timer _timer;
         Action _onOpenHistory;
+        readonly Queue<Tuple<string, string, string>> _queue = new Queue<Tuple<string, string, string>>();
+        bool _showing;
 
         protected override bool ShowWithoutActivation { get { return true; } }
 
@@ -1458,7 +1513,9 @@ namespace AIQuotaTray
                 if (_elapsedMs >= DurationMs)
                 {
                     _timer.Stop();
+                    _showing = false;
                     Hide();
+                    ShowNextFromQueue();
                 }
                 else
                 {
@@ -1480,17 +1537,41 @@ namespace AIQuotaTray
             MouseClick += (s, e) =>
             {
                 _timer.Stop();
+                _showing = false;
                 Hide();
                 if (!_closeRect.Contains(e.Location) && _onOpenHistory != null)
                     _onOpenHistory();
+                else
+                    ShowNextFromQueue();
             };
         }
 
         public void ShowToast(string title, string message, string kind)
         {
-            _title = title ?? "";
-            _message = message ?? "";
-            _kind = string.IsNullOrEmpty(kind) ? "info" : kind;
+            if (_showing)
+            {
+                if (_queue.Count < 20)
+                    _queue.Enqueue(Tuple.Create(title ?? "", message ?? "", string.IsNullOrEmpty(kind) ? "info" : kind));
+                return;
+            }
+            DisplayToast(title ?? "", message ?? "", string.IsNullOrEmpty(kind) ? "info" : kind);
+        }
+
+        void ShowNextFromQueue()
+        {
+            if (_queue.Count > 0 && !IsDisposed)
+            {
+                var next = _queue.Dequeue();
+                DisplayToast(next.Item1, next.Item2, next.Item3);
+            }
+        }
+
+        void DisplayToast(string title, string message, string kind)
+        {
+            _showing = true;
+            _title = title;
+            _message = message;
+            _kind = kind;
             _elapsedMs = 0;
             _hover = false;
 
@@ -1560,11 +1641,15 @@ namespace AIQuotaTray
     {
         Panel _listPanel;
         Action _onChanged;
+        Font _fTitle = new Font("Segoe UI Semibold", 9f);
+        Font _fTime = new Font("Segoe UI", 7.8f);
+        Font _fMsg = new Font("Segoe UI", 8.5f);
+        Icon _icon;
 
         public HistoryForm(Action onChanged)
         {
             _onChanged = onChanged;
-            try { Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { }
+            try { _icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); Icon = _icon; } catch { }
             Text = "AI Quota — Bildirim Geçmişi";
             AutoScaleMode = AutoScaleMode.None;
             Font = new Font("Segoe UI", 9f);
@@ -1637,7 +1722,12 @@ namespace AIQuotaTray
         public void ReloadList()
         {
             _listPanel.SuspendLayout();
-            _listPanel.Controls.Clear();
+            while (_listPanel.Controls.Count > 0)
+            {
+                var c = _listPanel.Controls[0];
+                _listPanel.Controls.RemoveAt(0);
+                c.Dispose();
+            }
             var items = NotificationLog.GetAll();
             if (items.Count == 0)
             {
@@ -1659,9 +1749,8 @@ namespace AIQuotaTray
                 Color accent = n.Kind == "warn" ? Color.FromArgb(245, 158, 11) : Color.FromArgb(56, 189, 248);
                 int msgH = 34;
                 using (var g = CreateGraphics())
-                using (var fMsg = new Font("Segoe UI", 8.5f))
                 {
-                    var sz = g.MeasureString(n.Message ?? "", fMsg, cardW - 24);
+                    var sz = g.MeasureString(n.Message ?? "", _fMsg, cardW - 24);
                     msgH = Math.Max(20, (int)Math.Ceiling(sz.Height) + 4);
                 }
                 int cardH = 30 + msgH + 8;
@@ -1681,7 +1770,7 @@ namespace AIQuotaTray
                 var lblT = new Label
                 {
                     Text = n.Title ?? "",
-                    Font = new Font("Segoe UI Semibold", 9f),
+                    Font = _fTitle,
                     ForeColor = Color.White,
                     Location = new Point(12, 7),
                     Size = new Size(cardW - 102, 18)
@@ -1689,7 +1778,7 @@ namespace AIQuotaTray
                 var lblTime = new Label
                 {
                     Text = n.Time ?? "",
-                    Font = new Font("Segoe UI", 7.8f),
+                    Font = _fTime,
                     ForeColor = Color.FromArgb(148, 163, 184),
                     Location = new Point(cardW - 86, 8),
                     Size = new Size(76, 16),
@@ -1698,7 +1787,7 @@ namespace AIQuotaTray
                 var lblM = new Label
                 {
                     Text = n.Message ?? "",
-                    Font = new Font("Segoe UI", 8.5f),
+                    Font = _fMsg,
                     ForeColor = Color.FromArgb(203, 213, 225),
                     Location = new Point(12, 28),
                     Size = new Size(cardW - 22, msgH)
@@ -1711,6 +1800,18 @@ namespace AIQuotaTray
                 y += cardH + 7;
             }
             _listPanel.ResumeLayout();
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                if (_fTitle != null) { _fTitle.Dispose(); _fTitle = null; }
+                if (_fTime != null) { _fTime.Dispose(); _fTime = null; }
+                if (_fMsg != null) { _fMsg.Dispose(); _fMsg = null; }
+                if (_icon != null) { _icon.Dispose(); _icon = null; }
+            }
+            base.Dispose(disposing);
         }
     }
 
@@ -1726,6 +1827,7 @@ namespace AIQuotaTray
         Rectangle _setupRect;
         Rectangle _historyRect;
         Rectangle _agToggleRect;
+        public DateTime LastDeactivatedUtc = DateTime.MinValue;
         const int BaseW = 328;
         int _baseH = 382;
 
@@ -1748,7 +1850,7 @@ namespace AIQuotaTray
             BackColor = Color.FromArgb(20, 23, 31);
             DoubleBuffered = true;
 
-            Deactivate += (s, e) => Hide();
+            Deactivate += (s, e) => { LastDeactivatedUtc = DateTime.UtcNow; Hide(); };
             MouseClick += (s, e) =>
             {
                 float s2 = PopupScale();
@@ -2281,7 +2383,7 @@ namespace AIQuotaTray
             }
         }
 
-        static int LoadSavedX()
+        public static int LoadSavedX()
         {
             try
             {
@@ -2333,7 +2435,7 @@ namespace AIQuotaTray
         {
             _userHidden = !vis;
             if (_userHidden) Hide();
-            else { Show(); EnforceTaskbarZOrder(); }
+            else EnforceTaskbarZOrder();
         }
 
         void EnforceTaskbarZOrder()
@@ -2349,9 +2451,19 @@ namespace AIQuotaTray
                 WinCred.SWP_NOMOVE | WinCred.SWP_NOSIZE | WinCred.SWP_NOACTIVATE);
         }
 
+        static float EffectiveFontSize()
+        {
+            float fSz = Math.Max(7, Math.Min(24, ProviderPrefs.PillFontSize));
+            var tgt = ProviderPrefs.GetTargetScreen();
+            int tbH = tgt.Bounds.Bottom - tgt.WorkingArea.Bottom;
+            if (tbH < 30) tbH = 48;
+            float maxFontForBar = Math.Max(8f, (tbH - 12) * 0.52f);
+            return Math.Min(fSz, maxFontForBar);
+        }
+
         static float ScaleFactor()
         {
-            return Math.Max(7, Math.Min(24, ProviderPrefs.PillFontSize)) / 9.5f;
+            return EffectiveFontSize() / 9.5f;
         }
 
         static int SegmentWidth()
@@ -2361,6 +2473,11 @@ namespace AIQuotaTray
         }
 
         public void UpdateLayout()
+        {
+            UpdateLayout(Left);
+        }
+
+        public void UpdateLayout(int preferredX)
         {
             Opacity = Math.Max(0.6, Math.Min(1.0, ProviderPrefs.PillOpacity / 100.0));
             float sc = ScaleFactor();
@@ -2373,7 +2490,7 @@ namespace AIQuotaTray
             int sw = SegmentWidth();
             int targetW = cnt == 0 ? (int)Math.Round(116 * sc) : (cnt * sw + 4);
             Size = new Size(targetW, targetH);
-            PositionOnTaskbar(Left);
+            PositionOnTaskbar(preferredX);
             Invalidate();
         }
 
@@ -2409,12 +2526,7 @@ namespace AIQuotaTray
             using (var pen = new Pen(Color.FromArgb(52, 58, 74), 1))
                 g.DrawRectangle(pen, 0, 0, Width - 1, Height - 1);
 
-            float fSz = Math.Max(7, Math.Min(24, ProviderPrefs.PillFontSize));
-            var tgt = ProviderPrefs.GetTargetScreen();
-            int tbH = tgt.Bounds.Bottom - tgt.WorkingArea.Bottom;
-            if (tbH < 30) tbH = 48;
-            float maxFontForBar = Math.Max(8f, (tbH - 12) * 0.52f);
-            if (fSz > maxFontForBar) fSz = maxFontForBar;
+            float fSz = EffectiveFontSize();
             float fSubSz = Math.Max(6.5f, fSz * 0.84f);
             using (var fMain = new Font("Segoe UI Semibold", fSz))
             using (var fSub = new Font("Segoe UI", fSubSz))
@@ -2558,14 +2670,19 @@ namespace AIQuotaTray
         CheckBox _chkShowPill, _chkStartup, _chkLowAlerts;
         ComboBox _cmbInterval, _cmbPillMode, _cmbOpacity, _cmbScreen;
         bool _prevClaudeAuth, _prevAgAuth, _prevCodexAuth;
+        bool _statusInitialized;
         Action _onDone;
+        Action _onLayout;
         Action<string> _onSnap;
+        Action _onBeforeUpdateExit;
 
-        public SetupForm(Action onDone, Action<string> onSnap)
+        public SetupForm(Action onDone, Action onLayout, Action<string> onSnap, Action onBeforeUpdateExit)
         {
             try { Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { }
             _onDone = onDone;
+            _onLayout = onLayout;
             _onSnap = onSnap;
+            _onBeforeUpdateExit = onBeforeUpdateExit;
             Text = "AI Quota — Ayarlar & AI Kurulumu";
             AutoScaleMode = AutoScaleMode.None;
             Font = new Font("Segoe UI", 9f);
@@ -2705,25 +2822,25 @@ namespace AIQuotaTray
                 Location = new Point(312, 119), Size = new Size(92, 22),
                 BackColor = Color.FromArgb(36, 42, 58), ForeColor = Color.White
             };
-            numFont.ValueChanged += (s, e) => { ProviderPrefs.PillFontSize = (int)numFont.Value; ProviderPrefs.Save(); if (_onDone != null) _onDone(); };
+            numFont.ValueChanged += (s, e) => { ProviderPrefs.PillFontSize = (int)numFont.Value; ProviderPrefs.Save(); if (_onLayout != null) _onLayout(); };
 
-            _chkShowPill.CheckedChanged  += (s, e) => { ProviderPrefs.ShowPill = _chkShowPill.Checked; ProviderPrefs.Save(); if (_onDone != null) _onDone(); };
+            _chkShowPill.CheckedChanged  += (s, e) => { ProviderPrefs.ShowPill = _chkShowPill.Checked; ProviderPrefs.Save(); if (_onLayout != null) _onLayout(); };
             _chkLowAlerts.CheckedChanged += (s, e) => { ProviderPrefs.LowQuotaAlerts = _chkLowAlerts.Checked; ProviderPrefs.Save(); };
             _chkStartup.CheckedChanged   += (s, e) => { ProviderPrefs.SetStartup(_chkStartup.Checked); };
             _cmbInterval.SelectedIndexChanged += (s, e) =>
             {
                 string sel = (_cmbInterval.SelectedItem ?? "2 dk").ToString().Replace(" dk", "");
                 int mins;
-                if (int.TryParse(sel, out mins)) { ProviderPrefs.RefreshMinutes = mins; ProviderPrefs.Save(); if (_onDone != null) _onDone(); }
+                if (int.TryParse(sel, out mins)) { ProviderPrefs.RefreshMinutes = mins; ProviderPrefs.Save(); if (_onLayout != null) _onLayout(); }
             };
-            _cmbPillMode.SelectedIndexChanged += (s, e) => { ProviderPrefs.PillMode = _cmbPillMode.SelectedIndex; ProviderPrefs.Save(); if (_onDone != null) _onDone(); };
+            _cmbPillMode.SelectedIndexChanged += (s, e) => { ProviderPrefs.PillMode = _cmbPillMode.SelectedIndex; ProviderPrefs.Save(); if (_onLayout != null) _onLayout(); };
             _cmbOpacity.SelectedIndexChanged  += (s, e) =>
             {
                 string sel = (_cmbOpacity.SelectedItem ?? "100%").ToString().Replace("%", "");
                 int op;
-                if (int.TryParse(sel, out op)) { ProviderPrefs.PillOpacity = op; ProviderPrefs.Save(); if (_onDone != null) _onDone(); }
+                if (int.TryParse(sel, out op)) { ProviderPrefs.PillOpacity = op; ProviderPrefs.Save(); if (_onLayout != null) _onLayout(); }
             };
-            _cmbScreen.SelectedIndexChanged += (s, e) => { ProviderPrefs.PillScreenIndex = _cmbScreen.SelectedIndex; ProviderPrefs.Save(); if (_onDone != null) _onDone(); };
+            _cmbScreen.SelectedIndexChanged += (s, e) => { ProviderPrefs.PillScreenIndex = _cmbScreen.SelectedIndex; ProviderPrefs.Save(); if (_onLayout != null) _onLayout(); };
 
             genPanel.Controls.AddRange(new Control[] { _chkShowPill, _chkLowAlerts, _chkStartup, lblInt, _cmbInterval, lblMode, _cmbPillMode, lblOp, _cmbOpacity, lblScr, _cmbScreen, lblSnap, btnSnapL, btnSnapC, btnSnapR, lblFont, numFont });
             Controls.Add(genPanel);
@@ -2752,7 +2869,7 @@ namespace AIQuotaTray
                 Cursor = Cursors.Hand
             };
             btnUpdate.FlatAppearance.BorderSize = 0;
-            btnUpdate.Click += (s, e) => AppUpdater.CheckAndPrompt(true, this, null, () => Application.Exit());
+            btnUpdate.Click += (s, e) => AppUpdater.CheckAndPrompt(true, this, null, _onBeforeUpdateExit ?? (() => Application.Exit()));
 
             var btnClose = new Button
             {
@@ -2890,10 +3007,11 @@ namespace AIQuotaTray
             _lblCodex.ForeColor = hasCodexAuth ? Color.FromArgb(34, 197, 94) : Color.FromArgb(245, 158, 11);
             _btnCodex.Text = hasCodexCli ? (hasCodexAuth ? "Hesap Değiştir" : "Giriş Yap") : "CLI Kur + Giriş";
 
-            bool changed = (hasClaudeAuth && !_prevClaudeAuth) || (hasAg && !_prevAgAuth) || (hasCodexAuth && !_prevCodexAuth);
+            bool changed = _statusInitialized && ((hasClaudeAuth && !_prevClaudeAuth) || (hasAg && !_prevAgAuth) || (hasCodexAuth && !_prevCodexAuth));
             _prevClaudeAuth = hasClaudeAuth;
             _prevAgAuth = hasAg;
             _prevCodexAuth = hasCodexAuth;
+            _statusInitialized = true;
             if (changed && _onDone != null) _onDone();
         }
 
@@ -2960,9 +3078,24 @@ namespace AIQuotaTray
 
     static class AppUpdater
     {
-        public const string CurrentVersion = "1.0.8";
+        public const string CurrentVersion = "1.0.9";
         const string Repo = "EczaciBey/ai-quota-tray";
         static string _notifiedVersion = "";
+
+        static void SafeInvoke(Form owner, Action action)
+        {
+            if (owner == null || owner.IsDisposed || !owner.IsHandleCreated) return;
+            try
+            {
+                owner.BeginInvoke((Action)(() =>
+                {
+                    if (owner.IsDisposed) return;
+                    action();
+                }));
+            }
+            catch (ObjectDisposedException) { }
+            catch (InvalidOperationException) { }
+        }
 
         static Version ParseVer(string tag)
         {
@@ -3000,10 +3133,10 @@ namespace AIQuotaTray
 
                     if (latest <= cur)
                     {
-                        if (manual && owner != null && !owner.IsDisposed)
-                            owner.BeginInvoke((Action)(() => MessageBox.Show(owner,
+                        if (manual)
+                            SafeInvoke(owner, () => MessageBox.Show(owner,
                                 "En güncel sürümü kullanıyorsunuz (v" + CurrentVersion + ").",
-                                "AI Quota Güncelleme", MessageBoxButtons.OK, MessageBoxIcon.Information)));
+                                "AI Quota Güncelleme", MessageBoxButtons.OK, MessageBoxIcon.Information));
                         return;
                     }
 
@@ -3032,21 +3165,20 @@ namespace AIQuotaTray
                         if (_notifiedVersion != tag)
                         {
                             _notifiedVersion = tag;
-                            if (owner != null && !owner.IsDisposed && onNotify != null)
-                                owner.BeginInvoke((Action)(() => onNotify(
+                            if (onNotify != null)
+                                SafeInvoke(owner, () => onNotify(
                                     "AI Quota Güncellemesi Var!",
                                     "Yeni sürüm (" + tag + ") yayında. Güncellemek için Ayarlar → Güncelleme butonuna basın.",
-                                    "info")));
+                                    "info"));
                         }
                         return;
                     }
 
                     if (string.IsNullOrEmpty(setupUrl))
                     {
-                        if (owner != null && !owner.IsDisposed)
-                            owner.BeginInvoke((Action)(() => MessageBox.Show(owner,
-                                "Yeni sürüm (" + tag + ") bulundu ancak kurulum dosyası eklenmemiş.",
-                                "AI Quota Güncelleme", MessageBoxButtons.OK, MessageBoxIcon.Warning)));
+                        SafeInvoke(owner, () => MessageBox.Show(owner,
+                            "Yeni sürüm (" + tag + ") bulundu ancak kurulum dosyası eklenmemiş.",
+                            "AI Quota Güncelleme", MessageBoxButtons.OK, MessageBoxIcon.Warning));
                         return;
                     }
 
@@ -3056,33 +3188,39 @@ namespace AIQuotaTray
                             "Yeni sürüm bulundu: " + tag + " (mevcut: v" + CurrentVersion + ")\n\nŞimdi indirilip kurulsun mu?",
                             "AI Quota Güncelleme", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
                         if (r != DialogResult.Yes) return;
-                        try
+                        Task.Run(() =>
                         {
-                            string tmpPath = Path.Combine(Path.GetTempPath(), "AIQuota-Setup.exe");
-                            using (var wc = new WebClient())
+                            try
                             {
-                                wc.Headers["User-Agent"] = "AIQuotaTray/" + CurrentVersion;
-                                wc.DownloadFile(setupUrl, tmpPath);
+                                string tmpPath = Path.Combine(Path.GetTempPath(), "AIQuota-Setup.exe");
+                                using (var wc = new WebClient())
+                                {
+                                    wc.Headers["User-Agent"] = "AIQuotaTray/" + CurrentVersion;
+                                    wc.DownloadFile(setupUrl, tmpPath);
+                                }
+                                SafeInvoke(owner, () =>
+                                {
+                                    owner.Hide();
+                                    Process.Start(new ProcessStartInfo { FileName = tmpPath, Arguments = "--update", UseShellExecute = true });
+                                    if (onBeforeInstall != null) onBeforeInstall();
+                                });
                             }
-                            if (owner != null && !owner.IsDisposed) owner.Hide();
-                            Process.Start(new ProcessStartInfo { FileName = tmpPath, Arguments = "--update", UseShellExecute = true });
-                            if (onBeforeInstall != null) onBeforeInstall();
-                        }
-                        catch (Exception ex)
-                        {
-                            MessageBox.Show(owner, "Güncelleme indirilemedi: " + ex.Message,
-                                "AI Quota", MessageBoxButtons.OK, MessageBoxIcon.Error);
-                        }
+                            catch (Exception ex)
+                            {
+                                SafeInvoke(owner, () => MessageBox.Show(owner, "Güncelleme indirilemedi: " + ex.Message,
+                                    "AI Quota", MessageBoxButtons.OK, MessageBoxIcon.Error));
+                            }
+                        });
                     };
 
-                    if (owner != null && !owner.IsDisposed) owner.BeginInvoke(promptInstall);
+                    SafeInvoke(owner, promptInstall);
                 }
                 catch
                 {
-                    if (manual && owner != null && !owner.IsDisposed)
-                        owner.BeginInvoke((Action)(() => MessageBox.Show(owner,
+                    if (manual)
+                        SafeInvoke(owner, () => MessageBox.Show(owner,
                             "Güncelleme kontrol edilemedi. İnternet bağlantınızı kontrol edin.",
-                            "AI Quota Güncelleme", MessageBoxButtons.OK, MessageBoxIcon.Warning)));
+                            "AI Quota Güncelleme", MessageBoxButtons.OK, MessageBoxIcon.Warning));
                 }
             });
         }
@@ -3098,13 +3236,19 @@ namespace AIQuotaTray
         ToastPopupForm _toast;
         TaskbarPillForm _pill;
         System.Windows.Forms.Timer _timer;
+        System.Windows.Forms.Timer _bootTimer;
+        System.Windows.Forms.Timer _updTimer;
+        System.Windows.Forms.Timer _firstRunTimer;
         bool _refreshing;
+        bool _refreshPending;
         bool _lastOk;
+        bool _exiting;
 
         public TrayApp(bool openSettingsOnStart)
         {
             try { ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12 | (SecurityProtocolType)12288; }
             catch { ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12; }
+            ServicePointManager.DefaultConnectionLimit = 16;
             _toast = new ToastPopupForm(OpenHistory);
             _popup = new PopupForm(() => { QuotaFetcher.ClearBackoff(); RefreshAsync(); }, OpenSetup, OpenHistory);
             var h = _popup.Handle;
@@ -3119,7 +3263,7 @@ namespace AIQuotaTray
             menu.Items.Add("Çıkış", null, (s, e) => ExitApp());
 
             _pill = new TaskbarPillForm(anchorX => TogglePopup(anchorX), menu);
-            _pill.UpdateLayout();
+            _pill.UpdateLayout(TaskbarPillForm.LoadSavedX());
             _pill.SetUserVisible(ProviderPrefs.ShowPill);
 
             _tray = new NotifyIcon
@@ -3139,42 +3283,45 @@ namespace AIQuotaTray
             _timer.Start();
 
             // Boot-time retry: if Wi-Fi wasn't ready at login, retry once after 15s + check for GitHub updates
-            var bootTimer = new System.Windows.Forms.Timer { Interval = 15000 };
-            bootTimer.Tick += (s, e) =>
+            _bootTimer = new System.Windows.Forms.Timer { Interval = 15000 };
+            _bootTimer.Tick += (s, e) =>
             {
-                bootTimer.Stop();
-                bootTimer.Dispose();
+                _bootTimer.Stop();
                 if (!_lastOk) RefreshAsync();
                 AppUpdater.CheckAndPrompt(false, _popup, Notify, ExitApp);
             };
-            bootTimer.Start();
+            _bootTimer.Start();
 
             // Periodic update check every 6 hours
-            var updTimer = new System.Windows.Forms.Timer { Interval = 6 * 60 * 60 * 1000 };
-            updTimer.Tick += (s, e) => AppUpdater.CheckAndPrompt(false, _popup, Notify, ExitApp);
-            updTimer.Start();
+            _updTimer = new System.Windows.Forms.Timer { Interval = 6 * 60 * 60 * 1000 };
+            _updTimer.Tick += (s, e) => AppUpdater.CheckAndPrompt(false, _popup, Notify, ExitApp);
+            _updTimer.Start();
 
             RefreshAsync();
             if (openSettingsOnStart || !SetupForm.HasAnyCredentials())
             {
-                var firstRunTimer = new System.Windows.Forms.Timer { Interval = 500 };
-                firstRunTimer.Tick += (s, e) =>
+                _firstRunTimer = new System.Windows.Forms.Timer { Interval = 500 };
+                _firstRunTimer.Tick += (s, e) =>
                 {
-                    firstRunTimer.Stop();
-                    firstRunTimer.Dispose();
+                    _firstRunTimer.Stop();
                     OpenSetup();
                 };
-                firstRunTimer.Start();
+                _firstRunTimer.Start();
             }
         }
 
-        void ApplyProviderChange()
+        void ApplyLayoutChange()
         {
             ProviderPrefs.Save();
             _popup.UpdateHeightAndReposition();
             _pill.UpdateLayout();
             _pill.SetUserVisible(ProviderPrefs.ShowPill);
             _timer.Interval = ProviderPrefs.RefreshMinutes * 60000;
+        }
+
+        void ApplyProviderChange()
+        {
+            ApplyLayoutChange();
             QuotaFetcher.ClearBackoff();
             RefreshAsync();
         }
@@ -3199,9 +3346,12 @@ namespace AIQuotaTray
         void Notify(string title, string message, string kind)
         {
             NotificationLog.Add(title, message, kind);
-            if (_popup != null && !_popup.IsDisposed) _popup.Invalidate();
             if (_history != null && !_history.IsDisposed && _history.Visible)
+            {
+                NotificationLog.MarkAllRead();
                 _history.ReloadList();
+            }
+            if (_popup != null && !_popup.IsDisposed) _popup.Invalidate();
             if (!WinCred.ShouldSuppressPopups() && _toast != null && !_toast.IsDisposed)
                 _toast.ShowToast(title, message, kind);
         }
@@ -3210,7 +3360,7 @@ namespace AIQuotaTray
         {
             if (_setup == null || _setup.IsDisposed)
             {
-                _setup = new SetupForm(() => ApplyProviderChange(), pos => _pill.SnapTo(pos));
+                _setup = new SetupForm(() => ApplyProviderChange(), () => ApplyLayoutChange(), pos => _pill.SnapTo(pos), ExitApp);
                 _setup.Show();
             }
             else
@@ -3253,6 +3403,8 @@ namespace AIQuotaTray
             }
             else
             {
+                if (!anchorX.HasValue && (DateTime.UtcNow - _popup.LastDeactivatedUtc).TotalMilliseconds < 250)
+                    return;
                 if (anchorX.HasValue) _popup.PositionAbovePoint(anchorX.Value);
                 else _popup.PositionBottomRight();
                 _popup.Show();
@@ -3297,8 +3449,10 @@ namespace AIQuotaTray
 
         void RefreshAsync()
         {
-            if (_refreshing) return;
+            if (_exiting) return;
+            if (_refreshing) { _refreshPending = true; return; }
             _refreshing = true;
+            _refreshPending = false;
             _popup.SetData(null, true);
             bool uC = ProviderPrefs.EnableClaude;
             bool uG = ProviderPrefs.EnableGemini;
@@ -3307,62 +3461,81 @@ namespace AIQuotaTray
             Task.Run(() => QuotaFetcher.FetchAll(uC, uG, uX)).ContinueWith(t =>
             {
                 var res = t.IsFaulted ? new QuotaResult() : t.Result;
-                _popup.BeginInvoke((Action)(() =>
+                if (_exiting || _popup == null || _popup.IsDisposed || !_popup.IsHandleCreated) return;
+                try
                 {
-                    _refreshing = false;
-                    _lastOk = (!uC || res.ClaudeOk) && (!uG || res.GeminiOk) && (!uX || res.CodexOk);
-                    _popup.SetData(res, false);
-                    _pill.SetData(res);
-
-                    var parts = new List<string>();
-                    if (uC) parts.Add(res.ClaudeSessionLeft.HasValue ? ("C:" + res.ClaudeSessionLeft + "%/" + (res.ClaudeWeeklyLeft ?? 0) + "%") : "C:—");
-                    if (uG) parts.Add(res.GeminiSessionLeft.HasValue ? ("G:" + res.GeminiSessionLeft + "%/" + (res.GeminiWeeklyLeft ?? 0) + "%") : "G:—");
-                    if (uX) parts.Add(res.CodexPrimaryLeft.HasValue ? ("X:" + res.CodexPrimaryLeft + "%" + (res.CodexSecondaryLeft.HasValue ? "/" + res.CodexSecondaryLeft + "%" : "")) : "X:—");
-                    _tray.Text = TrimTip(parts.Count > 0 ? ("AI Quota | " + string.Join(" | ", parts)) : "AI Quota");
-
-                    // Persistent banked reset alerts (survive PC shutdown via cache.json; logged even in fullscreen)
-                    if (uC && res.ClaudeOk && res.ClaudeResetCredits.HasValue)
+                    _popup.BeginInvoke((Action)(() =>
                     {
-                        if (prev.ClaudeResetCredits.HasValue && res.ClaudeResetCredits.Value > prev.ClaudeResetCredits.Value)
-                        {
-                            Notify("Claude Banked Reset Geldi!",
-                                "Yeni reset kredisi tanımlandı: " + res.ClaudeResetCredits.Value + " adet kullanılabilir.",
-                                "info");
-                        }
-                    }
-                    if (uX && res.CodexOk && res.CodexResetCredits.HasValue)
-                    {
-                        if (prev.CodexResetCredits.HasValue && res.CodexResetCredits.Value > prev.CodexResetCredits.Value)
-                        {
-                            Notify("Codex Banked Reset Geldi!",
-                                "Yeni reset kredisi tanımlandı: " + res.CodexResetCredits.Value + " adet kullanılabilir.",
-                                "info");
-                        }
-                    }
+                        if (_exiting || _popup.IsDisposed) return;
+                        _refreshing = false;
+                        _lastOk = (!uC || res.ClaudeOk) && (!uG || res.GeminiOk) && (!uX || res.CodexOk);
+                        _popup.SetData(res, false);
+                        _pill.SetData(res);
 
-                    // Persistent early/surprise weekly reset alerts (survive PC shutdown via cache.json)
-                    if (uC) CheckEarlyReset("Claude", res.ClaudeOk, prev.ClaudeWeeklyLeft, prev.ClaudeWeeklyResetAt, res.ClaudeWeeklyLeft);
-                    if (uG) CheckEarlyReset("Gemini", res.GeminiOk, prev.GeminiWeeklyLeft, prev.GeminiWeeklyResetAt, res.GeminiWeeklyLeft);
-                    if (uX) CheckEarlyReset("Codex",  res.CodexOk,  prev.CodexSecondaryLeft, prev.CodexSecondaryResetAt, res.CodexSecondaryLeft);
+                        var parts = new List<string>();
+                        if (uC) parts.Add(res.ClaudeSessionLeft.HasValue ? ("C:" + res.ClaudeSessionLeft + "%" + (res.ClaudeWeeklyLeft.HasValue ? "/" + res.ClaudeWeeklyLeft + "%" : "")) : "C:—");
+                        if (uG) parts.Add(res.GeminiSessionLeft.HasValue ? ("G:" + res.GeminiSessionLeft + "%" + (res.GeminiWeeklyLeft.HasValue ? "/" + res.GeminiWeeklyLeft + "%" : "")) : "G:—");
+                        if (uX) parts.Add(res.CodexPrimaryLeft.HasValue ? ("X:" + res.CodexPrimaryLeft + "%" + (res.CodexSecondaryLeft.HasValue ? "/" + res.CodexSecondaryLeft + "%" : "")) : "X:—");
+                        _tray.Text = TrimTip(parts.Count > 0 ? ("AI Quota | " + string.Join(" | ", parts)) : "AI Quota");
 
-                    // One-shot low quota alerts (<20%, reset at >=25%, silent in fullscreen)
-                    if (uC) { CheckLowQuota("c5", "Claude (5s)", res.ClaudeOk, res.ClaudeSessionLeft); CheckLowQuota("c7", "Claude (7g)", res.ClaudeOk, res.ClaudeWeeklyLeft); }
-                    if (uG) { CheckLowQuota("g5", "Gemini (5s)", res.GeminiOk, res.GeminiSessionLeft); CheckLowQuota("g7", "Gemini (7g)", res.GeminiOk, res.GeminiWeeklyLeft); }
-                    if (uX) { CheckLowQuota("x5", "Codex (5s)",  res.CodexOk,  res.CodexPrimaryLeft);  CheckLowQuota("x7", "Codex (7g)",  res.CodexOk,  res.CodexSecondaryLeft); }
-                }));
+                        // Persistent banked reset alerts (survive PC shutdown via cache.json; logged even in fullscreen)
+                        if (uC && res.ClaudeOk && res.ClaudeResetCredits.HasValue)
+                        {
+                            if (prev.ClaudeResetCredits.HasValue && res.ClaudeResetCredits.Value > prev.ClaudeResetCredits.Value)
+                            {
+                                Notify("Claude Banked Reset Geldi!",
+                                    "Yeni reset kredisi tanımlandı: " + res.ClaudeResetCredits.Value + " adet kullanılabilir.",
+                                    "info");
+                            }
+                        }
+                        if (uX && res.CodexOk && res.CodexResetCredits.HasValue)
+                        {
+                            if (prev.CodexResetCredits.HasValue && res.CodexResetCredits.Value > prev.CodexResetCredits.Value)
+                            {
+                                Notify("Codex Banked Reset Geldi!",
+                                    "Yeni reset kredisi tanımlandı: " + res.CodexResetCredits.Value + " adet kullanılabilir.",
+                                    "info");
+                            }
+                        }
+
+                        // Persistent early/surprise weekly reset alerts (survive PC shutdown via cache.json)
+                        if (uC) CheckEarlyReset("Claude", res.ClaudeOk, prev.ClaudeWeeklyLeft, prev.ClaudeWeeklyResetAt, res.ClaudeWeeklyLeft);
+                        if (uG) CheckEarlyReset("Gemini", res.GeminiOk, prev.GeminiWeeklyLeft, prev.GeminiWeeklyResetAt, res.GeminiWeeklyLeft);
+                        if (uX) CheckEarlyReset("Codex",  res.CodexOk,  prev.CodexSecondaryLeft, prev.CodexSecondaryResetAt, res.CodexSecondaryLeft);
+
+                        // One-shot low quota alerts (<20%, reset at >=25%, silent in fullscreen)
+                        if (uC) { CheckLowQuota("c5", "Claude (5s)", res.ClaudeOk, res.ClaudeSessionLeft); CheckLowQuota("c7", "Claude (7g)", res.ClaudeOk, res.ClaudeWeeklyLeft); }
+                        if (uG) { CheckLowQuota("g5", "Gemini (5s)", res.GeminiOk, res.GeminiSessionLeft); CheckLowQuota("g7", "Gemini (7g)", res.GeminiOk, res.GeminiWeeklyLeft); }
+                        if (uX) { CheckLowQuota("x5", "Codex (5s)",  res.CodexOk,  res.CodexPrimaryLeft);  CheckLowQuota("x7", "Codex (7g)",  res.CodexOk,  res.CodexSecondaryLeft); }
+
+                        if (_refreshPending) RefreshAsync();
+                    }));
+                }
+                catch (ObjectDisposedException) { }
+                catch (InvalidOperationException) { }
             });
         }
 
         void ExitApp()
         {
-            _timer.Stop();
-            _tray.Visible = false;
-            _tray.Dispose();
-            if (_iconHandle != IntPtr.Zero) WinCred.DestroyIcon(_iconHandle);
-            _pill.Close();
+            if (_exiting) return;
+            _exiting = true;
+            if (_timer != null) { _timer.Stop(); _timer.Dispose(); }
+            if (_bootTimer != null) { _bootTimer.Stop(); _bootTimer.Dispose(); }
+            if (_updTimer != null) { _updTimer.Stop(); _updTimer.Dispose(); }
+            if (_firstRunTimer != null) { _firstRunTimer.Stop(); _firstRunTimer.Dispose(); }
+            if (_tray != null)
+            {
+                _tray.Visible = false;
+                if (_tray.Icon != null) { _tray.Icon.Dispose(); _tray.Icon = null; }
+                _tray.Dispose();
+            }
+            if (_iconHandle != IntPtr.Zero) { WinCred.DestroyIcon(_iconHandle); _iconHandle = IntPtr.Zero; }
+            if (_setup != null && !_setup.IsDisposed) _setup.Close();
+            if (_pill != null && !_pill.IsDisposed) _pill.Close();
             if (_toast != null && !_toast.IsDisposed) _toast.Close();
             if (_history != null && !_history.IsDisposed) _history.Close();
-            _popup.Close();
+            if (_popup != null && !_popup.IsDisposed) _popup.Close();
             ExitThread();
         }
     }
