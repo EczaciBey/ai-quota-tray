@@ -16,12 +16,12 @@ namespace AIQuotaSetup
 {
     static class AppInfo
     {
-        public const string Version = "1.0.3";
+        public const string Version = "1.0.4";
         public const string Repo = "EczaciBey/ai-quota-tray";
         public const string DefaultNotes =
-            "• Güncelleme akışı sadeleştirildi: mevcut kurulum varsa ayar ekranı açılmaz.\n" +
-            "• Güncelleme sonrası yenilikler penceresi gösterilir.\n" +
-            "• Mevcut kısayol ve Windows ile başlat ayarlarınız korunur.";
+            "• Güncelleme penceresi sırası düzeltildi: önce 'Güncellendi' ekranı görünür.\n" +
+            "• 'Tamam' dedikten sonra uygulama sessizce açılır.\n" +
+            "• İlk kurulumda kurulum penceresi kapanıp ardından Ayarlar açılır.";
 
         public static string InstallDir
         {
@@ -178,7 +178,21 @@ namespace AIQuotaSetup
                 Enabled = false
             };
             btnOk.FlatAppearance.BorderSize = 0;
+            bool installOk = false;
             btnOk.Click += (s, e) => Close();
+            FormClosed += (s, e) =>
+            {
+                if (installOk)
+                {
+                    try
+                    {
+                        string targetExe = Path.Combine(AppInfo.InstallDir, "AIQuotaTray.exe");
+                        if (File.Exists(targetExe))
+                            Process.Start(new ProcessStartInfo { FileName = targetExe, WorkingDirectory = AppInfo.InstallDir, UseShellExecute = true });
+                    }
+                    catch { }
+                }
+            };
 
             Controls.AddRange(new Control[] { title, sub, notesBox, statusLbl, btnOk });
 
@@ -189,13 +203,12 @@ namespace AIQuotaSetup
                     try
                     {
                         CoreInstaller.CopyBinaries();
-                        string targetExe = Path.Combine(AppInfo.InstallDir, "AIQuotaTray.exe");
-                        Process.Start(new ProcessStartInfo { FileName = targetExe, WorkingDirectory = AppInfo.InstallDir, UseShellExecute = true });
+                        installOk = true;
                         string notes = CoreInstaller.FetchReleaseNotes().Replace("\r\n", "\n").Replace("\n", "\r\n");
                         BeginInvoke((Action)(() =>
                         {
                             notesBox.Text = notes;
-                            statusLbl.Text = "Ayarlarınız korundu ve uygulama başlatıldı.";
+                            statusLbl.Text = "Ayarlarınız korundu. Başlatmak için Tamam'a basın.";
                             statusLbl.ForeColor = Color.FromArgb(34, 197, 94);
                             btnOk.Enabled = true;
                         }));
@@ -350,6 +363,7 @@ namespace AIQuotaSetup
                     }
                 }
 
+                Hide();
                 Process.Start(new ProcessStartInfo { FileName = targetExe, Arguments = "--setup", WorkingDirectory = AppInfo.InstallDir, UseShellExecute = true });
                 Close();
             }

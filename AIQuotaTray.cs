@@ -2338,7 +2338,7 @@ namespace AIQuotaTray
 
     static class AppUpdater
     {
-        public const string CurrentVersion = "1.0.3";
+        public const string CurrentVersion = "1.0.4";
         const string Repo = "EczaciBey/ai-quota-tray";
         static string _notifiedVersion = "";
 
@@ -2442,6 +2442,7 @@ namespace AIQuotaTray
                                 wc.Headers["User-Agent"] = "AIQuotaTray/" + CurrentVersion;
                                 wc.DownloadFile(setupUrl, tmpPath);
                             }
+                            if (owner != null && !owner.IsDisposed) owner.Hide();
                             Process.Start(new ProcessStartInfo { FileName = tmpPath, Arguments = "--update", UseShellExecute = true });
                             if (onBeforeInstall != null) onBeforeInstall();
                         }
