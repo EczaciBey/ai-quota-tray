@@ -994,6 +994,8 @@ namespace AIQuotaTray
         {
             try
             {
+                // Never spawn an external console process during fullscreen apps/games
+                if (WinCred.IsForegroundFullscreen()) return false;
                 string agy = FindAgyExe();
                 if (string.IsNullOrEmpty(agy)) return false;
                 var psi = new ProcessStartInfo
@@ -1004,6 +1006,7 @@ namespace AIQuotaTray
                     RedirectStandardError = true,
                     UseShellExecute = false,
                     CreateNoWindow = true,
+                    WindowStyle = ProcessWindowStyle.Hidden,
                     StandardOutputEncoding = Encoding.UTF8
                 };
                 using (var proc = Process.Start(psi))
@@ -2187,7 +2190,7 @@ namespace AIQuotaTray
 
     static class AppUpdater
     {
-        public const string CurrentVersion = "1.0.0";
+        public const string CurrentVersion = "1.0.1";
         const string Repo = "EczaciBey/ai-quota-tray";
         static string _notifiedVersion = "";
 
@@ -2256,7 +2259,7 @@ namespace AIQuotaTray
 
                     if (!manual)
                     {
-                        if (tray != null && _notifiedVersion != tag)
+                        if (tray != null && _notifiedVersion != tag && !WinCred.IsForegroundFullscreen())
                         {
                             _notifiedVersion = tag;
                             if (owner != null && !owner.IsDisposed)
@@ -2467,7 +2470,7 @@ namespace AIQuotaTray
             if (string.IsNullOrWhiteSpace(prevResetAt)) return;
             DateTimeOffset scheduled;
             if (!DateTimeOffset.TryParse(prevResetAt, out scheduled)) return;
-            if (DateTimeOffset.UtcNow < scheduled.ToUniversalTime().AddMinutes(-5))
+            if (DateTimeOffset.UtcNow < scheduled.ToUniversalTime().AddMinutes(-5) && !WinCred.IsForegroundFullscreen())
             {
                 _tray.ShowBalloonTip(7000, providerName + " Erken Sıfırlandı!",
                     "Haftalık kotan planlanan zamandan önce yenilendi: %" + prevLeft.Value + " → %" + newLeft.Value,
@@ -2500,23 +2503,26 @@ namespace AIQuotaTray
                     if (uX) parts.Add(res.CodexPrimaryLeft.HasValue ? ("X:" + res.CodexPrimaryLeft + "%" + (res.CodexSecondaryLeft.HasValue ? "/" + res.CodexSecondaryLeft + "%" : "")) : "X:—");
                     _tray.Text = TrimTip(parts.Count > 0 ? ("AI Quota | " + string.Join(" | ", parts)) : "AI Quota");
 
-                    // Persistent banked reset alerts (survive PC shutdown via cache.json)
-                    if (uC && res.ClaudeOk && res.ClaudeResetCredits.HasValue)
+                    // Persistent banked reset alerts (survive PC shutdown via cache.json; silent in fullscreen)
+                    if (!WinCred.IsForegroundFullscreen())
                     {
-                        if (prev.ClaudeResetCredits.HasValue && res.ClaudeResetCredits.Value > prev.ClaudeResetCredits.Value)
+                        if (uC && res.ClaudeOk && res.ClaudeResetCredits.HasValue)
                         {
-                            _tray.ShowBalloonTip(7000, "Claude Banked Reset Geldi!",
-                                "Yeni reset kredisi tanımlandı: " + res.ClaudeResetCredits.Value + " adet kullanılabilir.",
-                                ToolTipIcon.Info);
+                            if (prev.ClaudeResetCredits.HasValue && res.ClaudeResetCredits.Value > prev.ClaudeResetCredits.Value)
+                            {
+                                _tray.ShowBalloonTip(7000, "Claude Banked Reset Geldi!",
+                                    "Yeni reset kredisi tanımlandı: " + res.ClaudeResetCredits.Value + " adet kullanılabilir.",
+                                    ToolTipIcon.Info);
+                            }
                         }
-                    }
-                    if (uX && res.CodexOk && res.CodexResetCredits.HasValue)
-                    {
-                        if (prev.CodexResetCredits.HasValue && res.CodexResetCredits.Value > prev.CodexResetCredits.Value)
+                        if (uX && res.CodexOk && res.CodexResetCredits.HasValue)
                         {
-                            _tray.ShowBalloonTip(7000, "Codex Banked Reset Geldi!",
-                                "Yeni reset kredisi tanımlandı: " + res.CodexResetCredits.Value + " adet kullanılabilir.",
-                                ToolTipIcon.Info);
+                            if (prev.CodexResetCredits.HasValue && res.CodexResetCredits.Value > prev.CodexResetCredits.Value)
+                            {
+                                _tray.ShowBalloonTip(7000, "Codex Banked Reset Geldi!",
+                                    "Yeni reset kredisi tanımlandı: " + res.CodexResetCredits.Value + " adet kullanılabilir.",
+                                    ToolTipIcon.Info);
+                            }
                         }
                     }
 
