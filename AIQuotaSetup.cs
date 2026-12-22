@@ -16,11 +16,12 @@ namespace AIQuotaSetup
 {
     static class AppInfo
     {
-        public const string Version = "1.0.10";
+        public const string Version = "1.0.11";
         public const string Repo = "EczaciBey/ai-quota-tray";
         public const string DefaultNotes =
-            "• Arka planda agy.exe usage fallback tamamen kaldırıldı; Gemini/Antigravity kotası artık %100 doğrudan HTTPS API ile alınır.\n" +
-            "• agy.exe'nin kendi başına başlattığı conhost.exe / --bg-updater kaynaklı anlık siyah konsol pencereleri tamamen engellendi.";
+            "• Gemini/Antigravity oturum algılama tüm kimlik kaynaklarını (antigravity-oauth-token-unified, antigravity-oauth-token, gemini:antigravity, CredEnumerate ve ~/.gemini/oauth_creds.json) destekleyecek şekilde genişletildi.\n" +
+            "• Görev çubuğundaki alt tempo çubuğu kaldırıldı; haftalık yüzdenin sağına vektörel yukarı/aşağı tempo oku (▲/▼) eklendi.\n" +
+            "• Kullanılmayan kodlar (DrawCard, Regex) ve SetupForm ikon kaynağı temizlendi; arka planda sıfır CLI/CMD süreci garanti edildi.";
 
         public static string InstallDir
         {

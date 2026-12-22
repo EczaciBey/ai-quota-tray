@@ -8,7 +8,6 @@ using System.IO;
 using System.Net;
 using System.Runtime.InteropServices;
 using System.Text;
-using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Web.Script.Serialization;
@@ -38,6 +37,9 @@ namespace AIQuotaTray
 
         [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
         static extern bool CredRead(string target, uint type, uint reservedFlag, out IntPtr credentialPtr);
+
+        [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+        static extern bool CredEnumerate(string filter, uint flags, out int count, out IntPtr credentialsPtr);
 
         [DllImport("advapi32.dll", SetLastError = true)]
         static extern void CredFree(IntPtr cred);
@@ -125,6 +127,37 @@ namespace AIQuotaTray
             {
                 CredFree(ptr);
             }
+        }
+
+        public static List<byte[]> ReadAllMatching(Func<string, bool> predicate)
+        {
+            var found = new List<Tuple<long, byte[]>>();
+            IntPtr pCreds;
+            int count;
+            if (!CredEnumerate(null, 0, out count, out pCreds)) return new List<byte[]>();
+            try
+            {
+                for (int i = 0; i < count; i++)
+                {
+                    IntPtr p = Marshal.ReadIntPtr(pCreds, i * IntPtr.Size);
+                    var c = (CREDENTIAL)Marshal.PtrToStructure(p, typeof(CREDENTIAL));
+                    if (c.Type != 1 || string.IsNullOrEmpty(c.TargetName)) continue;
+                    if (c.CredentialBlob == IntPtr.Zero || c.CredentialBlobSize == 0) continue;
+                    if (!predicate(c.TargetName)) continue;
+                    byte[] b = new byte[c.CredentialBlobSize];
+                    Marshal.Copy(c.CredentialBlob, b, 0, (int)c.CredentialBlobSize);
+                    long ts = ((long)c.LastWritten.dwHighDateTime << 32) | (uint)c.LastWritten.dwLowDateTime;
+                    found.Add(Tuple.Create(ts, b));
+                }
+            }
+            finally
+            {
+                CredFree(pCreds);
+            }
+            found.Sort((a, b) => b.Item1.CompareTo(a.Item1));
+            var list = new List<byte[]>(found.Count);
+            foreach (var item in found) list.Add(item.Item2);
+            return list;
         }
     }
 
@@ -883,15 +916,17 @@ namespace AIQuotaTray
             return null;
         }
 
-        static string RefreshGoogleToken(string refreshToken)
+        static string RefreshGoogleToken(string refreshToken, string clientId, string clientSecret)
         {
             if (string.IsNullOrEmpty(refreshToken)) return null;
+            string cid = !string.IsNullOrEmpty(clientId) ? clientId : GoogleClientId;
+            string csec = !string.IsNullOrEmpty(clientSecret) ? clientSecret : GoogleClientSecret;
             try
             {
                 string form = "grant_type=refresh_token"
                     + "&refresh_token=" + Uri.EscapeDataString(refreshToken)
-                    + "&client_id=" + Uri.EscapeDataString(GoogleClientId)
-                    + "&client_secret=" + Uri.EscapeDataString(GoogleClientSecret);
+                    + "&client_id=" + Uri.EscapeDataString(cid)
+                    + (string.IsNullOrEmpty(csec) ? "" : "&client_secret=" + Uri.EscapeDataString(csec));
                 var headers = new Dictionary<string, string>
                 {
                     { "Content-Type", "application/x-www-form-urlencoded" },
@@ -1054,171 +1089,285 @@ namespace AIQuotaTray
             }
         }
 
-        static void FetchGemini(QuotaResult res)
+        class GeminiCred
         {
+            public string AccessToken;
+            public string RefreshToken;
+            public DateTime? ExpiryUtc;
+            public string ClientId;
+            public string ClientSecret;
+        }
+
+        static GeminiCred ParseGeminiBlob(byte[] bytes)
+        {
+            if (bytes == null || bytes.Length == 0) return null;
             try
             {
-                // Pure HTTPS only: never spawn agy.exe in the background (it always spawns conhost.exe
-                // and a detached --bg-updater child process that can flash a console window).
-                byte[] bytes = WinCred.Read("gemini:antigravity");
-                if (bytes == null || bytes.Length == 0)
-                {
-                    res.GeminiError = "Antigravity oturumu yok";
-                    return;
-                }
-
-                string raw = Encoding.UTF8.GetString(bytes).Trim('\0');
+                string raw = Encoding.UTF8.GetString(bytes).Trim('\0').Trim();
                 if (!raw.StartsWith("go-keyring") && !raw.StartsWith("{"))
-                    raw = Encoding.Unicode.GetString(bytes).Trim('\0');
+                    raw = Encoding.Unicode.GetString(bytes).Trim('\0').Trim();
                 if (raw.StartsWith("go-keyring-base64:"))
-                    raw = Encoding.UTF8.GetString(Convert.FromBase64String(raw.Substring(18)));
+                    raw = Encoding.UTF8.GetString(Convert.FromBase64String(raw.Substring(18))).Trim();
+                return ParseGeminiJson(raw);
+            }
+            catch { return null; }
+        }
 
+        static GeminiCred ParseGeminiJson(string raw)
+        {
+            if (string.IsNullOrWhiteSpace(raw) || !raw.TrimStart().StartsWith("{")) return null;
+            try
+            {
                 var obj = Dict(Json.DeserializeObject(raw));
+                if (obj == null) return null;
                 var tokObj = Dict(GetVal(obj, "token"));
-                string token = (GetVal(tokObj, "access_token") as string) ?? (GetVal(obj, "access_token") as string);
-                string refreshTok = (GetVal(tokObj, "refresh_token") as string) ?? (GetVal(obj, "refresh_token") as string);
+                string access = (GetVal(tokObj, "access_token") as string) ?? (GetVal(obj, "access_token") as string);
+                string refresh = (GetVal(tokObj, "refresh_token") as string) ?? (GetVal(obj, "refresh_token") as string);
+                if (string.IsNullOrEmpty(access) && string.IsNullOrEmpty(refresh)) return null;
 
-                // Use cached refreshed token only if refresh token matches the current WinCred login
-                if (_cachedGeminiRefreshKey != refreshTok)
+                DateTime? expiryUtc = null;
+                string expStr = (GetVal(tokObj, "expiry") as string) ?? (GetVal(obj, "expiry") as string);
+                DateTimeOffset expDt;
+                if (!string.IsNullOrEmpty(expStr) && DateTimeOffset.TryParse(expStr, out expDt))
                 {
-                    _cachedGeminiToken = null;
-                    _cachedGeminiExpiry = DateTime.MinValue;
-                    _cachedGeminiRefreshKey = refreshTok;
-                }
-                if (!string.IsNullOrEmpty(_cachedGeminiToken) && DateTime.UtcNow < _cachedGeminiExpiry)
-                {
-                    token = _cachedGeminiToken;
+                    expiryUtc = expDt.UtcDateTime;
                 }
                 else
                 {
-                    string expStr = (GetVal(tokObj, "expiry") as string) ?? (GetVal(obj, "expiry") as string);
-                    DateTimeOffset expDt;
-                    if (!string.IsNullOrEmpty(expStr) && DateTimeOffset.TryParse(expStr, out expDt) && expDt.UtcDateTime <= DateTime.UtcNow.AddMinutes(1))
-                    {
-                        string fresh = RefreshGoogleToken(refreshTok);
-                        if (!string.IsNullOrEmpty(fresh)) token = fresh;
-                    }
+                    var expMs = GetDouble(tokObj, "expiry_date") ?? GetDouble(obj, "expiry_date");
+                    if (expMs.HasValue && expMs.Value > 1000000000000.0)
+                        expiryUtc = new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc).AddMilliseconds(expMs.Value);
                 }
 
-                if (string.IsNullOrEmpty(token))
+                return new GeminiCred
                 {
-                    token = RefreshGoogleToken(refreshTok);
-                    if (string.IsNullOrEmpty(token)) { res.GeminiError = "Token okunamadı"; return; }
-                }
+                    AccessToken = access,
+                    RefreshToken = refresh,
+                    ExpiryUtc = expiryUtc,
+                    ClientId = (GetVal(tokObj, "client_id") as string) ?? (GetVal(obj, "client_id") as string),
+                    ClientSecret = (GetVal(tokObj, "client_secret") as string) ?? (GetVal(obj, "client_secret") as string)
+                };
+            }
+            catch { return null; }
+        }
 
-                string baseHost = "https://daily-cloudcode-pa.googleapis.com";
-                Dictionary<string, string> headers = null;
-                string loadRaw = null;
-                for (int attempt = 0; attempt < 2; attempt++)
-                {
-                    headers = new Dictionary<string, string>
-                    {
-                        { "Authorization", "Bearer " + token },
-                        { "Content-Type", "application/json" },
-                        { "User-Agent", "antigravity/acp/2.0.0" }
-                    };
-                    try
-                    {
-                        loadRaw = HttpRequest(
-                            baseHost + "/v1internal:loadCodeAssist",
-                            "POST",
-                            headers,
-                            "{\"metadata\":{\"ideType\":\"ANTIGRAVITY\",\"platform\":\"WINDOWS_AMD64\",\"pluginType\":\"GEMINI\"}}"
-                        );
-                        break;
-                    }
-                    catch (WebException wex)
-                    {
-                        using (var hr = wex.Response as HttpWebResponse)
-                        {
-                            if (attempt == 0 && hr != null && (hr.StatusCode == HttpStatusCode.Unauthorized || hr.StatusCode == HttpStatusCode.Forbidden))
-                            {
-                                _cachedGeminiToken = null;
-                                _cachedGeminiExpiry = DateTime.MinValue;
-                                string fresh = RefreshGoogleToken(refreshTok);
-                                if (!string.IsNullOrEmpty(fresh)) { token = fresh; continue; }
-                            }
-                        }
-                        throw;
-                    }
-                }
-                var load = Dict(Json.DeserializeObject(loadRaw));
-                string proj = GetVal(load, "cloudaicompanionProject") as string;
-                var paid = Dict(GetVal(load, "paidTier"));
-                string tierName = GetVal(paid, "name") as string;
-                if (!string.IsNullOrEmpty(tierName))
-                    res.GeminiPlan = tierName.Replace("Google AI ", "Gemini ");
+        static List<GeminiCred> LoadGeminiCredentials()
+        {
+            var creds = new List<GeminiCred>();
+            var seen = new HashSet<string>();
+            Action<GeminiCred> add = c =>
+            {
+                if (c == null) return;
+                string key = (c.RefreshToken ?? "") + "|" + (c.AccessToken ?? "");
+                if (seen.Add(key)) creds.Add(c);
+            };
 
-                string reqBody = string.IsNullOrEmpty(proj) ? "{}" : "{\"project\":\"" + proj + "\"}";
+            // 1. Known Windows Credential Manager targets (Antigravity Desktop + agy CLI)
+            foreach (string target in new[] { "gemini:antigravity", "antigravity-oauth-token-unified", "antigravity-oauth-token" })
+                add(ParseGeminiBlob(WinCred.Read(target)));
 
-                // 1. Quota summary (buckets: gemini-5h, 3p-weekly, etc.)
+            // 2. Enumerate any other Antigravity/Gemini OAuth credentials (e.g. go-keyring service:user targets)
+            foreach (byte[] blob in WinCred.ReadAllMatching(t =>
+            {
+                string low = t.ToLowerInvariant();
+                if (!low.Contains("antigravity") && !low.Contains("gemini")) return false;
+                if (low.Contains("remote-control") || low.Contains("mesh-client") || low.Contains("csrf") || low.Contains("browser-profile")) return false;
+                return true;
+            }))
+            {
+                add(ParseGeminiBlob(blob));
+            }
+
+            // 3. File fallbacks (~/.gemini/oauth_creds.json, antigravity/oauth_creds.json)
+            string home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+            foreach (string rel in new[]
+            {
+                Path.Combine(".gemini", "oauth_creds.json"),
+                Path.Combine(".gemini", "antigravity", "oauth_creds.json"),
+                Path.Combine(".gemini", "antigravity-cli", "oauth_creds.json")
+            })
+            {
                 try
                 {
-                    string sumRaw = HttpRequest(baseHost + "/v1internal:retrieveUserQuotaSummary", "POST", headers, reqBody);
-                    var sum = Dict(Json.DeserializeObject(sumRaw));
-                    var groups = GetVal(sum, "groups") as IEnumerable;
-                    if (groups != null)
+                    string p = Path.Combine(home, rel);
+                    if (File.Exists(p)) add(ParseGeminiJson(File.ReadAllText(p, Encoding.UTF8)));
+                }
+                catch { }
+            }
+
+            return creds;
+        }
+
+        public static bool HasGeminiCredentials()
+        {
+            return LastGeminiOk || LoadGeminiCredentials().Count > 0;
+        }
+
+        static bool TryFetchGeminiWithCred(GeminiCred cred, QuotaResult res)
+        {
+            string token = cred.AccessToken;
+            string refreshTok = cred.RefreshToken;
+
+            // Use cached refreshed token only if refresh token matches this credential
+            if (!string.IsNullOrEmpty(refreshTok) && _cachedGeminiRefreshKey == refreshTok && !string.IsNullOrEmpty(_cachedGeminiToken) && DateTime.UtcNow < _cachedGeminiExpiry)
+            {
+                token = _cachedGeminiToken;
+            }
+            else if (cred.ExpiryUtc.HasValue && cred.ExpiryUtc.Value <= DateTime.UtcNow.AddMinutes(1))
+            {
+                string fresh = RefreshGoogleToken(refreshTok, cred.ClientId, cred.ClientSecret);
+                if (!string.IsNullOrEmpty(fresh))
+                {
+                    _cachedGeminiRefreshKey = refreshTok;
+                    token = fresh;
+                }
+            }
+
+            if (string.IsNullOrEmpty(token))
+            {
+                token = RefreshGoogleToken(refreshTok, cred.ClientId, cred.ClientSecret);
+                if (!string.IsNullOrEmpty(token)) _cachedGeminiRefreshKey = refreshTok;
+                if (string.IsNullOrEmpty(token)) return false;
+            }
+
+            string baseHost = "https://daily-cloudcode-pa.googleapis.com";
+            Dictionary<string, string> headers = null;
+            string loadRaw = null;
+            for (int attempt = 0; attempt < 2; attempt++)
+            {
+                headers = new Dictionary<string, string>
+                {
+                    { "Authorization", "Bearer " + token },
+                    { "Content-Type", "application/json" },
+                    { "User-Agent", "antigravity/acp/2.0.0" }
+                };
+                try
+                {
+                    loadRaw = HttpRequest(
+                        baseHost + "/v1internal:loadCodeAssist",
+                        "POST",
+                        headers,
+                        "{\"metadata\":{\"ideType\":\"ANTIGRAVITY\",\"platform\":\"WINDOWS_AMD64\",\"pluginType\":\"GEMINI\"}}"
+                    );
+                    break;
+                }
+                catch (WebException wex)
+                {
+                    using (var hr = wex.Response as HttpWebResponse)
                     {
-                        foreach (var g in groups)
+                        if (attempt == 0 && hr != null && (hr.StatusCode == HttpStatusCode.Unauthorized || hr.StatusCode == HttpStatusCode.Forbidden))
                         {
-                            var buckets = GetVal(Dict(g), "buckets") as IEnumerable;
-                            if (buckets == null) continue;
-                            foreach (var bObj in buckets)
+                            _cachedGeminiToken = null;
+                            _cachedGeminiExpiry = DateTime.MinValue;
+                            string fresh = RefreshGoogleToken(refreshTok, cred.ClientId, cred.ClientSecret);
+                            if (!string.IsNullOrEmpty(fresh))
                             {
-                                var b = Dict(bObj);
-                                string bid = GetVal(b, "bucketId") as string;
-                                var rem = GetDouble(b, "remainingFraction");
-                                if (!rem.HasValue) continue;
-                                int pct = Math.Max(0, Math.Min(100, (int)Math.Round(rem.Value * 100.0)));
-                                string rst = FormatReset(GetVal(b, "resetTime") as string);
-                                if (bid == "gemini-5h") { res.GeminiSessionLeft = pct; res.GeminiSessionReset = rst; }
-                                else if (bid == "gemini-weekly") { res.GeminiWeeklyLeft = pct; res.GeminiWeeklyReset = rst; res.GeminiWeeklyResetAt = (GetVal(b, "resetTime") as string) ?? ""; }
-                                else if (bid == "3p-5h") { res.AgSessionLeft = pct; res.AgSessionReset = rst; }
-                                else if (bid == "3p-weekly") { res.AgWeeklyLeft = pct; res.AgWeeklyReset = rst; }
+                                _cachedGeminiRefreshKey = refreshTok;
+                                token = fresh;
+                                continue;
                             }
+                        }
+                    }
+                    return false;
+                }
+            }
+            if (string.IsNullOrEmpty(loadRaw)) return false;
+
+            var load = Dict(Json.DeserializeObject(loadRaw));
+            string proj = GetVal(load, "cloudaicompanionProject") as string;
+            var paid = Dict(GetVal(load, "paidTier"));
+            string tierName = GetVal(paid, "name") as string;
+            if (!string.IsNullOrEmpty(tierName))
+                res.GeminiPlan = tierName.Replace("Google AI ", "Gemini ");
+
+            string reqBody = string.IsNullOrEmpty(proj) ? "{}" : "{\"project\":\"" + proj + "\"}";
+
+            // 1. Quota summary (buckets: gemini-5h, 3p-weekly, etc.)
+            try
+            {
+                string sumRaw = HttpRequest(baseHost + "/v1internal:retrieveUserQuotaSummary", "POST", headers, reqBody);
+                var sum = Dict(Json.DeserializeObject(sumRaw));
+                var groups = GetVal(sum, "groups") as IEnumerable;
+                if (groups != null)
+                {
+                    foreach (var g in groups)
+                    {
+                        var buckets = GetVal(Dict(g), "buckets") as IEnumerable;
+                        if (buckets == null) continue;
+                        foreach (var bObj in buckets)
+                        {
+                            var b = Dict(bObj);
+                            string bid = GetVal(b, "bucketId") as string;
+                            var rem = GetDouble(b, "remainingFraction");
+                            if (!rem.HasValue) continue;
+                            int pct = Math.Max(0, Math.Min(100, (int)Math.Round(rem.Value * 100.0)));
+                            string rst = FormatReset(GetVal(b, "resetTime") as string);
+                            if (bid == "gemini-5h") { res.GeminiSessionLeft = pct; res.GeminiSessionReset = rst; }
+                            else if (bid == "gemini-weekly") { res.GeminiWeeklyLeft = pct; res.GeminiWeeklyReset = rst; res.GeminiWeeklyResetAt = (GetVal(b, "resetTime") as string) ?? ""; }
+                            else if (bid == "3p-5h") { res.AgSessionLeft = pct; res.AgSessionReset = rst; }
+                            else if (bid == "3p-weekly") { res.AgWeeklyLeft = pct; res.AgWeeklyReset = rst; }
+                        }
+                    }
+                }
+            }
+            catch { }
+
+            // 2. Live model-level Gemini quota from retrieveUserQuota
+            if (!res.GeminiSessionLeft.HasValue)
+            {
+                try
+                {
+                    string qRaw = HttpRequest(baseHost + "/v1internal:retrieveUserQuota", "POST", headers, reqBody);
+                    var qRoot = Dict(Json.DeserializeObject(qRaw));
+                    var buckets = GetVal(qRoot, "buckets") as IEnumerable;
+                    if (buckets != null)
+                    {
+                        double? minRem = null;
+                        string minReset = null;
+                        foreach (var bObj in buckets)
+                        {
+                            var b = Dict(bObj);
+                            string mid = (GetVal(b, "modelId") as string ?? "").ToLowerInvariant();
+                            if (!mid.Contains("gemini")) continue;
+                            var rem = GetDouble(b, "remainingFraction");
+                            if (!rem.HasValue) continue;
+                            if (!minRem.HasValue || rem.Value < minRem.Value)
+                            {
+                                minRem = rem.Value;
+                                minReset = GetVal(b, "resetTime") as string;
+                            }
+                        }
+                        if (minRem.HasValue)
+                        {
+                            res.GeminiSessionLeft = Math.Max(0, Math.Min(100, (int)Math.Round(minRem.Value * 100.0)));
+                            res.GeminiSessionReset = FormatReset(minReset);
                         }
                     }
                 }
                 catch { }
+            }
 
-                // 2. Live model-level Gemini quota from retrieveUserQuota
-                if (!res.GeminiSessionLeft.HasValue)
+            res.GeminiOk = res.GeminiSessionLeft.HasValue || res.GeminiWeeklyLeft.HasValue || res.AgSessionLeft.HasValue || res.AgWeeklyLeft.HasValue;
+            if (res.GeminiOk) LastGeminiOk = true;
+            return res.GeminiOk;
+        }
+
+        static void FetchGemini(QuotaResult res)
+        {
+            try
+            {
+                // Pure HTTPS only: never spawn agy.exe in the background.
+                var creds = LoadGeminiCredentials();
+                if (creds.Count == 0)
                 {
-                    try
-                    {
-                        string qRaw = HttpRequest(baseHost + "/v1internal:retrieveUserQuota", "POST", headers, reqBody);
-                        var qRoot = Dict(Json.DeserializeObject(qRaw));
-                        var buckets = GetVal(qRoot, "buckets") as IEnumerable;
-                        if (buckets != null)
-                        {
-                            double? minRem = null;
-                            string minReset = null;
-                            foreach (var bObj in buckets)
-                            {
-                                var b = Dict(bObj);
-                                string mid = (GetVal(b, "modelId") as string ?? "").ToLowerInvariant();
-                                if (!mid.Contains("gemini")) continue;
-                                var rem = GetDouble(b, "remainingFraction");
-                                if (!rem.HasValue) continue;
-                                if (!minRem.HasValue || rem.Value < minRem.Value)
-                                {
-                                    minRem = rem.Value;
-                                    minReset = GetVal(b, "resetTime") as string;
-                                }
-                            }
-                            if (minRem.HasValue)
-                            {
-                                res.GeminiSessionLeft = Math.Max(0, Math.Min(100, (int)Math.Round(minRem.Value * 100.0)));
-                                res.GeminiSessionReset = FormatReset(minReset);
-                            }
-                        }
-                    }
-                    catch { }
+                    res.GeminiError = "Antigravity oturumu yok";
+                    return;
                 }
-
-                res.GeminiOk = res.GeminiSessionLeft.HasValue || res.GeminiWeeklyLeft.HasValue || res.AgSessionLeft.HasValue || res.AgWeeklyLeft.HasValue;
-                if (res.GeminiOk) LastGeminiOk = true;
-                else res.GeminiError = "Veri alınamadı";
+                foreach (var cred in creds)
+                {
+                    if (TryFetchGeminiWithCred(cred, res)) return;
+                }
+                res.GeminiError = "Antigravity oturumu yenilenmeli";
             }
             catch
             {
@@ -2166,30 +2315,6 @@ namespace AIQuotaTray
                 g.DrawString(right, fFoot, bFoot, w - sz.Width - 14, h - 22);
             }
         }
-
-        void DrawCard(Graphics g, int x, int y, int w, int h, string title, string status, bool ok,
-            string l1, int? p1, string r1, Color c1,
-            string l2, int? p2, string r2, Color c2)
-        {
-            var rect = new Rectangle(x, y, w, h);
-            using (var bBg = new SolidBrush(Color.FromArgb(27, 31, 43)))
-            using (var pBd = new Pen(Color.FromArgb(40, 46, 61), 1))
-            {
-                FillRounded(g, bBg, rect, 10);
-                DrawRounded(g, pBd, rect, 10);
-            }
-            using (var fTitle = new Font("Segoe UI Semibold", 9.2f))
-            using (var fStat = new Font("Segoe UI", 8f))
-            using (var bWhite = new SolidBrush(Color.FromArgb(248, 250, 252)))
-            using (var bStat = new SolidBrush(ok ? Color.FromArgb(34, 197, 94) : Color.FromArgb(245, 158, 11)))
-            {
-                g.DrawString(title, fTitle, bWhite, x + 11, y + 8);
-                var sz = g.MeasureString(status, fStat);
-                g.DrawString(status, fStat, bStat, x + w - sz.Width - 11, y + 9);
-            }
-            DrawRow(g, x + 11, y + 32, w - 22, l1, p1, r1, c1);
-            DrawRow(g, x + 11, y + 63, w - 22, l2, p2, r2, c2);
-        }
     }
 
     class TaskbarPillForm : Form
@@ -2358,7 +2483,8 @@ namespace AIQuotaTray
         static int SegmentWidth()
         {
             float sc = ScaleFactor();
-            return (int)Math.Round((ProviderPrefs.PillMode == 0 ? 108 : 70) * sc);
+            int baseW = ProviderPrefs.PillMode == 0 ? 116 : (ProviderPrefs.PillMode == 2 ? 78 : 70);
+            return (int)Math.Round(baseW * sc);
         }
 
         public void UpdateLayout()
@@ -2455,12 +2581,9 @@ namespace AIQuotaTray
             float sc = ScaleFactor();
             if (drawDivider) g.DrawLine(bSep, x + 2, 6, x + 2, Height - 6);
 
-            int barH = Math.Max(3, (int)Math.Round(3 * sc));
-            int textAreaH = Height - barH - 2;
-
             float dotSz = Math.Max(6f, 8f * sc);
             float dotX = x + 9 * sc;
-            float dotY = (textAreaH - dotSz) / 2f;
+            float dotY = (Height - dotSz) / 2f;
             using (var bDot = new SolidBrush(dotColor))
                 g.FillEllipse(bDot, dotX, dotY, dotSz, dotSz);
 
@@ -2468,64 +2591,76 @@ namespace AIQuotaTray
             string s1 = prefix + " " + (primary.HasValue ? (primary.Value + "%") : "—");
             var sz1 = g.MeasureString(s1, fMain);
             float txtX = dotX + dotSz + 4 * sc;
-            float txtY = (textAreaH - sz1.Height) / 2f;
+            float txtY = (Height - sz1.Height) / 2f;
             using (var bVal = new SolidBrush(PillNumColor(primary)))
                 g.DrawString(s1, fMain, bVal, txtX, txtY);
+
+            float afterWeeklyX = txtX + sz1.Width - 2 * sc;
+            bool showWeekly = (ProviderPrefs.PillMode == 0 || ProviderPrefs.PillMode == 2) && p2.HasValue;
 
             if (ProviderPrefs.PillMode == 0 && p2.HasValue)
             {
                 string s2 = "/" + p2.Value + "%";
                 var sz2 = g.MeasureString(s2, fSub);
-                float s2Y = (textAreaH - sz2.Height) / 2f + 0.5f * sc;
+                float s2X = txtX + sz1.Width - 4 * sc;
+                float s2Y = (Height - sz2.Height) / 2f + 0.5f * sc;
                 using (var bW = new SolidBrush(PillWeeklyColor(p2)))
-                    g.DrawString(s2, fSub, bW, txtX + sz1.Width - 4 * sc, s2Y);
+                    g.DrawString(s2, fSub, bW, s2X, s2Y);
+                afterWeeklyX = s2X + sz2.Width - 2 * sc;
             }
 
-            // Bottom weekly progress bar + expected pace tick
-            int barX = x + (int)Math.Round(8 * sc);
-            int barW = Math.Max(20, segW - (int)Math.Round(16 * sc));
-            int barY = Height - barH - 2;
-            using (var bTrack = new SolidBrush(Color.FromArgb(42, 48, 64)))
-                g.FillRectangle(bTrack, barX, barY, barW, barH);
-
-            double? expectedFrac = null;
-            if (!string.IsNullOrWhiteSpace(weeklyResetAt))
+            // Weekly pace up/down arrow right next to the weekly percentage
+            if (showWeekly && !string.IsNullOrWhiteSpace(weeklyResetAt))
             {
                 DateTimeOffset dt;
                 if (DateTimeOffset.TryParse(weeklyResetAt, out dt))
                 {
                     double hrs = (dt.ToUniversalTime() - DateTimeOffset.UtcNow).TotalHours;
                     if (hrs > 0 && hrs <= 170)
-                        expectedFrac = Math.Max(0.0, Math.Min(1.0, hrs / 168.0));
-                }
-            }
+                    {
+                        double expectedPct = Math.Max(0.0, Math.Min(100.0, (hrs / 168.0) * 100.0));
+                        double delta = p2.Value - expectedPct;
+                        float aw = Math.Max(5.5f, 6.5f * sc);
+                        float ah = Math.Max(4.5f, 5.5f * sc);
+                        float ax = Math.Min(afterWeeklyX + 1.5f * sc, x + segW - aw - 5 * sc);
+                        float cy = Height / 2f;
 
-            if (p2.HasValue)
-            {
-                double actualFrac = Math.Max(0.0, Math.Min(1.0, p2.Value / 100.0));
-                Color paceColor = Color.FromArgb(100, 116, 139); // balanced
-                if (p2.Value < 20)
-                    paceColor = Color.FromArgb(239, 68, 68); // critical red
-                else if (expectedFrac.HasValue)
-                {
-                    double delta = (actualFrac - expectedFrac.Value) * 100.0;
-                    if (delta <= -20) paceColor = Color.FromArgb(239, 68, 68);
-                    else if (delta <= -6) paceColor = Color.FromArgb(245, 158, 11);
-                    else if (delta >= 6) paceColor = Color.FromArgb(34, 197, 94);
+                        if (delta >= 6.0)
+                        {
+                            // Comfortable / ahead: green up arrow ▲
+                            var pts = new[]
+                            {
+                                new PointF(ax + aw / 2f, cy - ah / 2f),
+                                new PointF(ax + aw, cy + ah / 2f),
+                                new PointF(ax, cy + ah / 2f)
+                            };
+                            using (var bUp = new SolidBrush(Color.FromArgb(34, 197, 94)))
+                                g.FillPolygon(bUp, pts);
+                        }
+                        else if (delta <= -6.0)
+                        {
+                            // Burning fast: amber (or red if critical) down arrow ▼
+                            Color downCol = (delta <= -20.0 || p2.Value < 20)
+                                ? Color.FromArgb(239, 68, 68)
+                                : Color.FromArgb(245, 158, 11);
+                            var pts = new[]
+                            {
+                                new PointF(ax, cy - ah / 2f),
+                                new PointF(ax + aw, cy - ah / 2f),
+                                new PointF(ax + aw / 2f, cy + ah / 2f)
+                            };
+                            using (var bDn = new SolidBrush(downCol))
+                                g.FillPolygon(bDn, pts);
+                        }
+                        else
+                        {
+                            // Balanced: subtle horizontal dash
+                            float dh = Math.Max(1.6f, 2f * sc);
+                            using (var bEq = new SolidBrush(Color.FromArgb(148, 163, 184)))
+                                g.FillRectangle(bEq, ax, cy - dh / 2f, aw, dh);
+                        }
+                    }
                 }
-                int fillW = p2.Value > 0 ? Math.Max(2, (int)Math.Round(barW * actualFrac)) : 0;
-                if (fillW > 0)
-                {
-                    using (var bFill = new SolidBrush(paceColor))
-                        g.FillRectangle(bFill, barX, barY, fillW, barH);
-                }
-            }
-
-            if (expectedFrac.HasValue)
-            {
-                int tickX = barX + (int)Math.Round(barW * expectedFrac.Value);
-                using (var bTick = new SolidBrush(Color.FromArgb(235, 255, 255, 255)))
-                    g.FillRectangle(bTick, tickX - 1, barY - 1, 2, barH + 2);
             }
 
             if (resetCount.HasValue && resetCount.Value > 0)
@@ -2564,10 +2699,11 @@ namespace AIQuotaTray
         Action _onLayout;
         Action<string> _onSnap;
         Action _onBeforeUpdateExit;
+        Icon _icon;
 
         public SetupForm(Action onDone, Action onLayout, Action<string> onSnap, Action onBeforeUpdateExit)
         {
-            try { Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { }
+            try { _icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); Icon = _icon; } catch { }
             _onDone = onDone;
             _onLayout = onLayout;
             _onSnap = onSnap;
@@ -2867,7 +3003,7 @@ namespace AIQuotaTray
             string codexCred = !string.IsNullOrWhiteSpace(codexHome)
                 ? Path.Combine(codexHome, "auth.json")
                 : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".codex", "auth.json");
-            bool hasAg = WinCred.Read("gemini:antigravity") != null || QuotaFetcher.LastGeminiOk;
+            bool hasAg = QuotaFetcher.HasGeminiCredentials();
             return File.Exists(claudeCred) || File.Exists(codexCred) || hasAg;
         }
 
@@ -2880,7 +3016,7 @@ namespace AIQuotaTray
             _lblClaude.ForeColor = hasClaudeAuth ? Color.FromArgb(34, 197, 94) : Color.FromArgb(245, 158, 11);
             _btnClaude.Text = hasClaudeCli ? (hasClaudeAuth ? "Tekrar Giriş" : "Giriş Yap") : "CLI Kur + Giriş";
 
-            bool hasAg = WinCred.Read("gemini:antigravity") != null || QuotaFetcher.LastGeminiOk;
+            bool hasAg = QuotaFetcher.HasGeminiCredentials();
             bool hasAgyCli = HasCommand("agy");
             _lblGemini.Text = hasAg ? "● Oturum Aktif" : (hasAgyCli ? "● Oturum Açılmamış (agy kurulu)" : "● CLI Kurulu Değil (agy)");
             _lblGemini.ForeColor = hasAg ? Color.FromArgb(34, 197, 94) : Color.FromArgb(245, 158, 11);
@@ -2963,11 +3099,17 @@ namespace AIQuotaTray
             });
             RunTempPsScript("antigravity", ps);
         }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing && _icon != null) { _icon.Dispose(); _icon = null; }
+            base.Dispose(disposing);
+        }
     }
 
     static class AppUpdater
     {
-        public const string CurrentVersion = "1.0.10";
+        public const string CurrentVersion = "1.0.11";
         const string Repo = "EczaciBey/ai-quota-tray";
         static string _notifiedVersion = "";
 
