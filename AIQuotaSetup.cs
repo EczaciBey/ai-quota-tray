@@ -16,11 +16,11 @@ namespace AIQuotaSetup
 {
     static class AppInfo
     {
-        public const string Version = "1.0.12";
+        public const string Version = "1.0.13";
         public const string Repo = "EczaciBey/ai-quota-tray";
         public const string DefaultNotes =
-            "• agy CLI (agy login) ile açılan oturumlarda Google OAuth token yenileme için tüm 4 resmi Antigravity/agy OAuth istemci çifti ve cloudcode-pa.googleapis.com yedek ucu eklendi.\n" +
-            "• Evdeki PC'de görülen 'Antigravity oturumu yenilenmeli' hatası arka planda sıfır CLI/CMD süreciyle kökten giderildi.";
+            "• Yeni unified Antigravity oturumları (gemini:antigravity-unified) için doğrudan HTTPS GET https://aicode.googleapis.com/v1alpha:fetchQuotaStatus ve v1beta:fetchLicenses desteği eklendi.\n" +
+            "• Evdeki PC'de eski cloudcode-pa ucundan dönen 403 hatası kökten çözüldü (arka planda sıfır CLI/CMD süreci).";
 
         public static string InstallDir
         {

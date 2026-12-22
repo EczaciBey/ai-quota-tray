@@ -1115,6 +1115,7 @@ namespace AIQuotaTray
             public DateTime? ExpiryUtc;
             public string ClientId;
             public string ClientSecret;
+            public bool IsUnified;
         }
 
         static GeminiCred ParseGeminiBlob(byte[] bytes)
@@ -1161,6 +1162,10 @@ namespace AIQuotaTray
                         expiryUtc = new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc).AddMilliseconds(expMs.Value);
                 }
 
+                bool isUnified = false;
+                object uniObj = GetVal(obj, "unified");
+                if (uniObj is bool) isUnified = (bool)uniObj;
+
                 return new GeminiCred
                 {
                     AccessToken = access,
@@ -1169,7 +1174,8 @@ namespace AIQuotaTray
                     ClientId = (GetVal(tokObj, "client_id") as string) ?? (GetVal(tokObj, "clientId") as string)
                         ?? (GetVal(obj, "client_id") as string) ?? (GetVal(obj, "clientId") as string),
                     ClientSecret = (GetVal(tokObj, "client_secret") as string) ?? (GetVal(tokObj, "clientSecret") as string)
-                        ?? (GetVal(obj, "client_secret") as string) ?? (GetVal(obj, "clientSecret") as string)
+                        ?? (GetVal(obj, "client_secret") as string) ?? (GetVal(obj, "clientSecret") as string),
+                    IsUnified = isUnified
                 };
             }
             catch { return null; }
@@ -1186,8 +1192,8 @@ namespace AIQuotaTray
                 if (seen.Add(key)) creds.Add(c);
             };
 
-            // 1. Known Windows Credential Manager targets (Antigravity Desktop + agy CLI)
-            foreach (string target in new[] { "gemini:antigravity", "antigravity-oauth-token-unified", "antigravity-oauth-token" })
+            // 1. Known Windows Credential Manager targets (Antigravity Desktop + agy CLI unified)
+            foreach (string target in new[] { "gemini:antigravity", "gemini:antigravity-unified", "antigravity-oauth-token-unified", "antigravity-oauth-token" })
                 add(ParseGeminiBlob(WinCred.Read(target)));
 
             // 2. Enumerate any other Antigravity/Gemini OAuth credentials (e.g. go-keyring service:user targets)
@@ -1227,6 +1233,125 @@ namespace AIQuotaTray
             return LastGeminiOk || LoadGeminiCredentials().Count > 0;
         }
 
+        static void ParseQuotaSummaryGroups(IEnumerable groups, QuotaResult res)
+        {
+            if (groups == null) return;
+            foreach (var g in groups)
+            {
+                var buckets = GetVal(Dict(g), "buckets") as IEnumerable;
+                if (buckets == null) continue;
+                foreach (var bObj in buckets)
+                {
+                    var b = Dict(bObj);
+                    string bid = GetVal(b, "bucketId") as string;
+                    var rem = GetDouble(b, "remainingFraction");
+                    if (!rem.HasValue) continue;
+                    int pct = Math.Max(0, Math.Min(100, (int)Math.Round(rem.Value * 100.0)));
+                    string rst = FormatReset(GetVal(b, "resetTime") as string);
+                    if (bid == "gemini-5h") { res.GeminiSessionLeft = pct; res.GeminiSessionReset = rst; }
+                    else if (bid == "gemini-weekly") { res.GeminiWeeklyLeft = pct; res.GeminiWeeklyReset = rst; res.GeminiWeeklyResetAt = (GetVal(b, "resetTime") as string) ?? ""; }
+                    else if (bid == "3p-5h") { res.AgSessionLeft = pct; res.AgSessionReset = rst; }
+                    else if (bid == "3p-weekly") { res.AgWeeklyLeft = pct; res.AgWeeklyReset = rst; }
+                }
+            }
+        }
+
+        static bool TryFetchGeminiViaAicode(ref string token, GeminiCred cred, QuotaResult res)
+        {
+            string qsRaw = null;
+            Dictionary<string, string> headers = null;
+            for (int attempt = 0; attempt < 2; attempt++)
+            {
+                headers = new Dictionary<string, string>
+                {
+                    { "Authorization", "Bearer " + token },
+                    { "Accept", "application/json" },
+                    { "User-Agent", "antigravity/acp/2.0.0" }
+                };
+                try
+                {
+                    qsRaw = HttpRequest("https://aicode.googleapis.com/v1alpha:fetchQuotaStatus", "GET", headers, null);
+                    break;
+                }
+                catch (WebException wex)
+                {
+                    using (var hr = wex.Response as HttpWebResponse)
+                    {
+                        if (attempt == 0 && hr != null && (hr.StatusCode == HttpStatusCode.Unauthorized || hr.StatusCode == HttpStatusCode.Forbidden))
+                        {
+                            _cachedGeminiToken = null;
+                            _cachedGeminiExpiry = DateTime.MinValue;
+                            string fresh = RefreshGoogleToken(cred.RefreshToken, cred.ClientId, cred.ClientSecret);
+                            if (!string.IsNullOrEmpty(fresh))
+                            {
+                                _cachedGeminiRefreshKey = cred.RefreshToken;
+                                token = fresh;
+                                continue;
+                            }
+                        }
+                    }
+                    return false;
+                }
+                catch { return false; }
+            }
+            if (string.IsNullOrEmpty(qsRaw)) return false;
+
+            var qs = Dict(Json.DeserializeObject(qsRaw));
+            var summary = Dict(GetVal(qs, "quotaSummary"));
+            ParseQuotaSummaryGroups(GetVal(summary, "groups") as IEnumerable, res);
+
+            // Fallback: model-level buckets if quotaSummary had no 5h value
+            if (!res.GeminiSessionLeft.HasValue)
+            {
+                var buckets = GetVal(qs, "buckets") as IEnumerable;
+                if (buckets != null)
+                {
+                    double? minRem = null;
+                    string minReset = null;
+                    foreach (var bObj in buckets)
+                    {
+                        var b = Dict(bObj);
+                        var mObj = Dict(GetVal(b, "model"));
+                        string mid = ((GetVal(mObj, "modelId") as string) ?? (GetVal(b, "modelId") as string) ?? "").ToLowerInvariant();
+                        if (!mid.Contains("gemini")) continue;
+                        var rem = GetDouble(b, "remainingFraction");
+                        if (!rem.HasValue) continue;
+                        if (!minRem.HasValue || rem.Value < minRem.Value)
+                        {
+                            minRem = rem.Value;
+                            minReset = GetVal(b, "resetTime") as string;
+                        }
+                    }
+                    if (minRem.HasValue)
+                    {
+                        res.GeminiSessionLeft = Math.Max(0, Math.Min(100, (int)Math.Round(minRem.Value * 100.0)));
+                        res.GeminiSessionReset = FormatReset(minReset);
+                    }
+                }
+            }
+
+            // Optional plan name from v1beta:fetchLicenses
+            try
+            {
+                string licRaw = HttpRequest("https://aicode.googleapis.com/v1beta:fetchLicenses", "GET", headers, null);
+                var lic = Dict(Json.DeserializeObject(licRaw));
+                var licenses = GetVal(lic, "licenses") as IEnumerable;
+                if (licenses != null)
+                {
+                    foreach (var lObj in licenses)
+                    {
+                        string tn = GetVal(Dict(lObj), "tierDisplayName") as string;
+                        if (!string.IsNullOrEmpty(tn)) { res.GeminiPlan = tn.Replace("Google AI ", "Gemini "); break; }
+                    }
+                }
+            }
+            catch { }
+
+            res.GeminiOk = res.GeminiSessionLeft.HasValue || res.GeminiWeeklyLeft.HasValue || res.AgSessionLeft.HasValue || res.AgWeeklyLeft.HasValue;
+            if (res.GeminiOk) LastGeminiOk = true;
+            return res.GeminiOk;
+        }
+
         static bool TryFetchGeminiWithCred(GeminiCred cred, QuotaResult res)
         {
             string token = cred.AccessToken;
@@ -1253,6 +1378,10 @@ namespace AIQuotaTray
                 if (!string.IsNullOrEmpty(token)) _cachedGeminiRefreshKey = refreshTok;
                 if (string.IsNullOrEmpty(token)) return false;
             }
+
+            // Unified agy tokens use aicode.googleapis.com/v1alpha:fetchQuotaStatus directly
+            if (cred.IsUnified && TryFetchGeminiViaAicode(ref token, cred, res))
+                return true;
 
             string[] baseHosts = new[] { "https://daily-cloudcode-pa.googleapis.com", "https://cloudcode-pa.googleapis.com" };
             string baseHost = baseHosts[0];
@@ -1302,85 +1431,69 @@ namespace AIQuotaTray
                 }
                 if (!string.IsNullOrEmpty(loadRaw)) break;
             }
-            if (string.IsNullOrEmpty(loadRaw)) return false;
-
-            var load = Dict(Json.DeserializeObject(loadRaw));
-            string proj = GetVal(load, "cloudaicompanionProject") as string;
-            var paid = Dict(GetVal(load, "paidTier"));
-            string tierName = GetVal(paid, "name") as string;
-            if (!string.IsNullOrEmpty(tierName))
-                res.GeminiPlan = tierName.Replace("Google AI ", "Gemini ");
-
-            string reqBody = string.IsNullOrEmpty(proj) ? "{}" : "{\"project\":\"" + proj + "\"}";
-
-            // 1. Quota summary (buckets: gemini-5h, 3p-weekly, etc.)
-            try
+            if (!string.IsNullOrEmpty(loadRaw))
             {
-                string sumRaw = HttpRequest(baseHost + "/v1internal:retrieveUserQuotaSummary", "POST", headers, reqBody);
-                var sum = Dict(Json.DeserializeObject(sumRaw));
-                var groups = GetVal(sum, "groups") as IEnumerable;
-                if (groups != null)
-                {
-                    foreach (var g in groups)
-                    {
-                        var buckets = GetVal(Dict(g), "buckets") as IEnumerable;
-                        if (buckets == null) continue;
-                        foreach (var bObj in buckets)
-                        {
-                            var b = Dict(bObj);
-                            string bid = GetVal(b, "bucketId") as string;
-                            var rem = GetDouble(b, "remainingFraction");
-                            if (!rem.HasValue) continue;
-                            int pct = Math.Max(0, Math.Min(100, (int)Math.Round(rem.Value * 100.0)));
-                            string rst = FormatReset(GetVal(b, "resetTime") as string);
-                            if (bid == "gemini-5h") { res.GeminiSessionLeft = pct; res.GeminiSessionReset = rst; }
-                            else if (bid == "gemini-weekly") { res.GeminiWeeklyLeft = pct; res.GeminiWeeklyReset = rst; res.GeminiWeeklyResetAt = (GetVal(b, "resetTime") as string) ?? ""; }
-                            else if (bid == "3p-5h") { res.AgSessionLeft = pct; res.AgSessionReset = rst; }
-                            else if (bid == "3p-weekly") { res.AgWeeklyLeft = pct; res.AgWeeklyReset = rst; }
-                        }
-                    }
-                }
-            }
-            catch { }
+                var load = Dict(Json.DeserializeObject(loadRaw));
+                string proj = GetVal(load, "cloudaicompanionProject") as string;
+                var paid = Dict(GetVal(load, "paidTier"));
+                string tierName = GetVal(paid, "name") as string;
+                if (!string.IsNullOrEmpty(tierName))
+                    res.GeminiPlan = tierName.Replace("Google AI ", "Gemini ");
 
-            // 2. Live model-level Gemini quota from retrieveUserQuota
-            if (!res.GeminiSessionLeft.HasValue)
-            {
+                string reqBody = string.IsNullOrEmpty(proj) ? "{}" : "{\"project\":\"" + proj + "\"}";
+
+                // 1. Quota summary (buckets: gemini-5h, 3p-weekly, etc.)
                 try
                 {
-                    string qRaw = HttpRequest(baseHost + "/v1internal:retrieveUserQuota", "POST", headers, reqBody);
-                    var qRoot = Dict(Json.DeserializeObject(qRaw));
-                    var buckets = GetVal(qRoot, "buckets") as IEnumerable;
-                    if (buckets != null)
-                    {
-                        double? minRem = null;
-                        string minReset = null;
-                        foreach (var bObj in buckets)
-                        {
-                            var b = Dict(bObj);
-                            string mid = (GetVal(b, "modelId") as string ?? "").ToLowerInvariant();
-                            if (!mid.Contains("gemini")) continue;
-                            var rem = GetDouble(b, "remainingFraction");
-                            if (!rem.HasValue) continue;
-                            if (!minRem.HasValue || rem.Value < minRem.Value)
-                            {
-                                minRem = rem.Value;
-                                minReset = GetVal(b, "resetTime") as string;
-                            }
-                        }
-                        if (minRem.HasValue)
-                        {
-                            res.GeminiSessionLeft = Math.Max(0, Math.Min(100, (int)Math.Round(minRem.Value * 100.0)));
-                            res.GeminiSessionReset = FormatReset(minReset);
-                        }
-                    }
+                    string sumRaw = HttpRequest(baseHost + "/v1internal:retrieveUserQuotaSummary", "POST", headers, reqBody);
+                    var sum = Dict(Json.DeserializeObject(sumRaw));
+                    ParseQuotaSummaryGroups(GetVal(sum, "groups") as IEnumerable, res);
                 }
                 catch { }
+
+                // 2. Live model-level Gemini quota from retrieveUserQuota
+                if (!res.GeminiSessionLeft.HasValue)
+                {
+                    try
+                    {
+                        string qRaw = HttpRequest(baseHost + "/v1internal:retrieveUserQuota", "POST", headers, reqBody);
+                        var qRoot = Dict(Json.DeserializeObject(qRaw));
+                        var buckets = GetVal(qRoot, "buckets") as IEnumerable;
+                        if (buckets != null)
+                        {
+                            double? minRem = null;
+                            string minReset = null;
+                            foreach (var bObj in buckets)
+                            {
+                                var b = Dict(bObj);
+                                string mid = (GetVal(b, "modelId") as string ?? "").ToLowerInvariant();
+                                if (!mid.Contains("gemini")) continue;
+                                var rem = GetDouble(b, "remainingFraction");
+                                if (!rem.HasValue) continue;
+                                if (!minRem.HasValue || rem.Value < minRem.Value)
+                                {
+                                    minRem = rem.Value;
+                                    minReset = GetVal(b, "resetTime") as string;
+                                }
+                            }
+                            if (minRem.HasValue)
+                            {
+                                res.GeminiSessionLeft = Math.Max(0, Math.Min(100, (int)Math.Round(minRem.Value * 100.0)));
+                                res.GeminiSessionReset = FormatReset(minReset);
+                            }
+                        }
+                    }
+                    catch { }
+                }
+
+                res.GeminiOk = res.GeminiSessionLeft.HasValue || res.GeminiWeeklyLeft.HasValue || res.AgSessionLeft.HasValue || res.AgWeeklyLeft.HasValue;
+                if (res.GeminiOk) { LastGeminiOk = true; return true; }
             }
 
-            res.GeminiOk = res.GeminiSessionLeft.HasValue || res.GeminiWeeklyLeft.HasValue || res.AgSessionLeft.HasValue || res.AgWeeklyLeft.HasValue;
-            if (res.GeminiOk) LastGeminiOk = true;
-            return res.GeminiOk;
+            // Final HTTPS fallback: aicode.googleapis.com/v1alpha:fetchQuotaStatus
+            if (!cred.IsUnified)
+                return TryFetchGeminiViaAicode(ref token, cred, res);
+            return false;
         }
 
         static void FetchGemini(QuotaResult res)
@@ -3140,7 +3253,7 @@ namespace AIQuotaTray
 
     static class AppUpdater
     {
-        public const string CurrentVersion = "1.0.12";
+        public const string CurrentVersion = "1.0.13";
         const string Repo = "EczaciBey/ai-quota-tray";
         static string _notifiedVersion = "";
 
