@@ -8,6 +8,7 @@ using System.IO;
 using System.Net;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Web.Script.Serialization;
@@ -852,11 +853,13 @@ namespace AIQuotaTray
         public static void ClearBackoff()
         {
             _claudeBackoffUntil = DateTime.MinValue;
+            _lastAgyRun = DateTime.MinValue;
             _cachedGeminiToken = null;
             _cachedGeminiExpiry = DateTime.MinValue;
             _cachedGeminiRefreshKey = null;
         }
 
+        static DateTime _lastAgyRun = DateTime.MinValue;
         static string _cachedGeminiRefreshKey;
 
         static string RefreshClaudeToken(string credPath, Dictionary<string, object> root, Dictionary<string, object> oauth)
@@ -1256,100 +1259,116 @@ namespace AIQuotaTray
             }
         }
 
-        static bool TryFetchGeminiViaAicode(ref string token, GeminiCred cred, QuotaResult res)
+        static string FindAgyExe()
         {
-            string qsRaw = null;
-            Dictionary<string, string> headers = null;
-            for (int attempt = 0; attempt < 2; attempt++)
+            string localApp = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+            string wingetLink = Path.Combine(localApp, "Microsoft", "WinGet", "Links", "agy.exe");
+            if (File.Exists(wingetLink)) return wingetLink;
+            string wgPkgs = Path.Combine(localApp, "Microsoft", "WinGet", "Packages");
+            if (Directory.Exists(wgPkgs))
             {
-                headers = new Dictionary<string, string>
-                {
-                    { "Authorization", "Bearer " + token },
-                    { "Accept", "application/json" },
-                    { "User-Agent", "antigravity/acp/2.0.0" }
-                };
                 try
                 {
-                    qsRaw = HttpRequest("https://aicode.googleapis.com/v1alpha:fetchQuotaStatus", "GET", headers, null);
-                    break;
-                }
-                catch (WebException wex)
-                {
-                    using (var hr = wex.Response as HttpWebResponse)
+                    foreach (string dir in Directory.GetDirectories(wgPkgs, "Google.AntigravityCLI*"))
                     {
-                        if (attempt == 0 && hr != null && (hr.StatusCode == HttpStatusCode.Unauthorized || hr.StatusCode == HttpStatusCode.Forbidden))
-                        {
-                            _cachedGeminiToken = null;
-                            _cachedGeminiExpiry = DateTime.MinValue;
-                            string fresh = RefreshGoogleToken(cred.RefreshToken, cred.ClientId, cred.ClientSecret);
-                            if (!string.IsNullOrEmpty(fresh))
-                            {
-                                _cachedGeminiRefreshKey = cred.RefreshToken;
-                                token = fresh;
-                                continue;
-                            }
-                        }
+                        string p = Path.Combine(dir, "agy.exe");
+                        if (File.Exists(p)) return p;
+                    }
+                }
+                catch { }
+            }
+            string pathEnv = Environment.GetEnvironmentVariable("PATH") ?? "";
+            foreach (string dir in pathEnv.Split(';'))
+            {
+                if (string.IsNullOrWhiteSpace(dir)) continue;
+                try
+                {
+                    string p = Path.Combine(dir.Trim(), "agy.exe");
+                    if (File.Exists(p)) return p;
+                }
+                catch { }
+            }
+            return null;
+        }
+
+        static bool TryFetchGeminiViaAgy(QuotaResult res)
+        {
+            try
+            {
+                // Never spawn agy during fullscreen games / presentation / Focus Assist.
+                if (WinCred.ShouldSuppressPopups() || (DateTime.UtcNow - _lastAgyRun).TotalMinutes < 3)
+                {
+                    if (_lastGood != null && (_lastGood.GeminiSessionLeft.HasValue || _lastGood.GeminiWeeklyLeft.HasValue))
+                    {
+                        ApplyGeminiCache(res);
+                        res.GeminiOk = true;
+                        return true;
                     }
                     return false;
                 }
-                catch { return false; }
-            }
-            if (string.IsNullOrEmpty(qsRaw)) return false;
-
-            var qs = Dict(Json.DeserializeObject(qsRaw));
-            var summary = Dict(GetVal(qs, "quotaSummary"));
-            ParseQuotaSummaryGroups(GetVal(summary, "groups") as IEnumerable, res);
-
-            // Fallback: model-level buckets if quotaSummary had no 5h value
-            if (!res.GeminiSessionLeft.HasValue)
-            {
-                var buckets = GetVal(qs, "buckets") as IEnumerable;
-                if (buckets != null)
+                string agy = FindAgyExe();
+                if (string.IsNullOrEmpty(agy)) return false;
+                var psi = new ProcessStartInfo
                 {
-                    double? minRem = null;
-                    string minReset = null;
-                    foreach (var bObj in buckets)
+                    FileName = agy,
+                    Arguments = "usage",
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                    UseShellExecute = false,
+                    CreateNoWindow = true,
+                    WindowStyle = ProcessWindowStyle.Hidden,
+                    StandardOutputEncoding = Encoding.UTF8,
+                    StandardErrorEncoding = Encoding.UTF8
+                };
+                // Critical: prevents agy.exe from spawning a detached --bg-updater child process that flashes a CMD window!
+                psi.EnvironmentVariables["AGY_CLI_DISABLE_AUTO_UPDATE"] = "1";
+                using (var proc = Process.Start(psi))
+                {
+                    var stdout = new StringBuilder();
+                    proc.OutputDataReceived += (s, ev) => { if (ev.Data != null) stdout.AppendLine(ev.Data); };
+                    proc.ErrorDataReceived += (s, ev) => { };
+                    proc.BeginOutputReadLine();
+                    proc.BeginErrorReadLine();
+                    bool exited = proc.WaitForExit(10000);
+                    _lastAgyRun = DateTime.UtcNow;
+                    if (!exited) { try { proc.Kill(); } catch { } return false; }
+                    proc.WaitForExit();
+                    string outText = stdout.ToString();
+                    if (proc.ExitCode != 0 || string.IsNullOrWhiteSpace(outText)) return false;
+                    foreach (string line in outText.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries))
                     {
-                        var b = Dict(bObj);
-                        var mObj = Dict(GetVal(b, "model"));
-                        string mid = ((GetVal(mObj, "modelId") as string) ?? (GetVal(b, "modelId") as string) ?? "").ToLowerInvariant();
-                        if (!mid.Contains("gemini")) continue;
-                        var rem = GetDouble(b, "remainingFraction");
-                        if (!rem.HasValue) continue;
-                        if (!minRem.HasValue || rem.Value < minRem.Value)
+                        var pctMatch = Regex.Match(line, @"(\d{1,3})\s*%");
+                        if (!pctMatch.Success) continue;
+                        int pct;
+                        if (!int.TryParse(pctMatch.Groups[1].Value, out pct)) continue;
+                        pct = Math.Max(0, Math.Min(100, pct));
+
+                        string rst = "—";
+                        var dtMatch = Regex.Match(line, @"\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}:\d{2}Z|\s+\d{2}:\d{2}\s*[+-]\d{2}(?::?\d{2})?)");
+                        if (dtMatch.Success) rst = FormatReset(dtMatch.Value);
+
+                        bool isGemini = line.IndexOf("Gemini", StringComparison.OrdinalIgnoreCase) >= 0;
+                        bool isClaude = line.IndexOf("Claude", StringComparison.OrdinalIgnoreCase) >= 0;
+                        bool is5h = line.IndexOf("Five Hour", StringComparison.OrdinalIgnoreCase) >= 0;
+                        bool is7d = line.IndexOf("Weekly", StringComparison.OrdinalIgnoreCase) >= 0;
+
+                        if (isGemini)
                         {
-                            minRem = rem.Value;
-                            minReset = GetVal(b, "resetTime") as string;
+                            if (is5h) { res.GeminiSessionLeft = pct; res.GeminiSessionReset = rst; }
+                            else if (is7d) { res.GeminiWeeklyLeft = pct; res.GeminiWeeklyReset = rst; if (dtMatch.Success) res.GeminiWeeklyResetAt = dtMatch.Value; }
+                        }
+                        else if (isClaude)
+                        {
+                            if (is5h) { res.AgSessionLeft = pct; res.AgSessionReset = rst; }
+                            else if (is7d) { res.AgWeeklyLeft = pct; res.AgWeeklyReset = rst; }
                         }
                     }
-                    if (minRem.HasValue)
-                    {
-                        res.GeminiSessionLeft = Math.Max(0, Math.Min(100, (int)Math.Round(minRem.Value * 100.0)));
-                        res.GeminiSessionReset = FormatReset(minReset);
-                    }
+                    res.GeminiOk = res.GeminiSessionLeft.HasValue || res.GeminiWeeklyLeft.HasValue;
+                    if (res.GeminiOk) LastGeminiOk = true;
+                    return res.GeminiOk;
                 }
             }
-
-            // Optional plan name from v1beta:fetchLicenses
-            try
-            {
-                string licRaw = HttpRequest("https://aicode.googleapis.com/v1beta:fetchLicenses", "GET", headers, null);
-                var lic = Dict(Json.DeserializeObject(licRaw));
-                var licenses = GetVal(lic, "licenses") as IEnumerable;
-                if (licenses != null)
-                {
-                    foreach (var lObj in licenses)
-                    {
-                        string tn = GetVal(Dict(lObj), "tierDisplayName") as string;
-                        if (!string.IsNullOrEmpty(tn)) { res.GeminiPlan = tn.Replace("Google AI ", "Gemini "); break; }
-                    }
-                }
-            }
-            catch { }
-
-            res.GeminiOk = res.GeminiSessionLeft.HasValue || res.GeminiWeeklyLeft.HasValue || res.AgSessionLeft.HasValue || res.AgWeeklyLeft.HasValue;
-            if (res.GeminiOk) LastGeminiOk = true;
-            return res.GeminiOk;
+            catch { return false; }
         }
 
         static bool TryFetchGeminiWithCred(GeminiCred cred, QuotaResult res)
@@ -1378,10 +1397,6 @@ namespace AIQuotaTray
                 if (!string.IsNullOrEmpty(token)) _cachedGeminiRefreshKey = refreshTok;
                 if (string.IsNullOrEmpty(token)) return false;
             }
-
-            // Unified agy tokens use aicode.googleapis.com/v1alpha:fetchQuotaStatus directly
-            if (cred.IsUnified && TryFetchGeminiViaAicode(ref token, cred, res))
-                return true;
 
             string[] baseHosts = new[] { "https://daily-cloudcode-pa.googleapis.com", "https://cloudcode-pa.googleapis.com" };
             string baseHost = baseHosts[0];
@@ -1490,9 +1505,6 @@ namespace AIQuotaTray
                 if (res.GeminiOk) { LastGeminiOk = true; return true; }
             }
 
-            // Final HTTPS fallback: aicode.googleapis.com/v1alpha:fetchQuotaStatus
-            if (!cred.IsUnified)
-                return TryFetchGeminiViaAicode(ref token, cred, res);
             return false;
         }
 
@@ -1500,22 +1512,19 @@ namespace AIQuotaTray
         {
             try
             {
-                // Pure HTTPS only: never spawn agy.exe in the background.
                 var creds = LoadGeminiCredentials();
-                if (creds.Count == 0)
-                {
-                    res.GeminiError = "Antigravity oturumu yok";
-                    return;
-                }
                 foreach (var cred in creds)
                 {
                     if (TryFetchGeminiWithCred(cred, res)) return;
                 }
-                res.GeminiError = "Antigravity oturumu yenilenmeli";
+                // Silent agy fallback (AGY_CLI_DISABLE_AUTO_UPDATE=1 prevents --bg-updater CMD flash)
+                if (TryFetchGeminiViaAgy(res)) return;
+                res.GeminiError = creds.Count == 0 ? "Antigravity oturumu yok" : "Antigravity oturumu yenilenmeli";
             }
             catch
             {
-                res.GeminiError = "Antigravity oturumu yenilenmeli";
+                if (!TryFetchGeminiViaAgy(res))
+                    res.GeminiError = "Antigravity oturumu yenilenmeli";
             }
         }
     }
@@ -3253,7 +3262,7 @@ namespace AIQuotaTray
 
     static class AppUpdater
     {
-        public const string CurrentVersion = "1.0.13";
+        public const string CurrentVersion = "1.0.14";
         const string Repo = "EczaciBey/ai-quota-tray";
         static string _notifiedVersion = "";
 

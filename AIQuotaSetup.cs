@@ -16,11 +16,11 @@ namespace AIQuotaSetup
 {
     static class AppInfo
     {
-        public const string Version = "1.0.13";
+        public const string Version = "1.0.14";
         public const string Repo = "EczaciBey/ai-quota-tray";
         public const string DefaultNotes =
-            "• Yeni unified Antigravity oturumları (gemini:antigravity-unified) için doğrudan HTTPS GET https://aicode.googleapis.com/v1alpha:fetchQuotaStatus ve v1beta:fetchLicenses desteği eklendi.\n" +
-            "• Evdeki PC'de eski cloudcode-pa ucundan dönen 403 hatası kökten çözüldü (arka planda sıfır CLI/CMD süreci).";
+            "• Evdeki PC'de %100/%100 gösteren aicode.googleapis.com ucu kaldırıldı; doğrudan HTTPS (daily-cloudcode-pa) başarısız olursa AGY_CLI_DISABLE_AUTO_UPDATE=1 ile sessiz agy usage yedeği çalışır.\n" +
+            "• AGY_CLI_DISABLE_AUTO_UPDATE=1 sayesinde agy.exe artık --bg-updater alt süreci ve anlık siyah CMD penceresi açmaz.";
 
         public static string InstallDir
         {
