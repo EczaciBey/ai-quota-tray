@@ -16,10 +16,11 @@ namespace AIQuotaSetup
 {
     static class AppInfo
     {
-        public const string Version = "1.0.9";
+        public const string Version = "1.0.10";
         public const string Repo = "EczaciBey/ai-quota-tray";
         public const string DefaultNotes =
-            "• Neon hata taraması sonrası 15 kararlılık ve kaynak sızıntısı düzeltmesi (agy timeout deadlock, HTTP bağlantı havuzu, BeginInvoke güvenliği, bildirim kuyruğu, GDI/timer temizliği, görev çubuğu taşma/kayma düzeltmeleri).";
+            "• Arka planda agy.exe usage fallback tamamen kaldırıldı; Gemini/Antigravity kotası artık %100 doğrudan HTTPS API ile alınır.\n" +
+            "• agy.exe'nin kendi başına başlattığı conhost.exe / --bg-updater kaynaklı anlık siyah konsol pencereleri tamamen engellendi.";
 
         public static string InstallDir
         {

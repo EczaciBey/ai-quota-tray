@@ -813,22 +813,12 @@ namespace AIQuotaTray
         public static void ClearBackoff()
         {
             _claudeBackoffUntil = DateTime.MinValue;
-            _lastAgyRun = DateTime.MinValue;
             _cachedGeminiToken = null;
             _cachedGeminiExpiry = DateTime.MinValue;
             _cachedGeminiRefreshKey = null;
         }
 
-        static DateTime _lastAgyRun = DateTime.MinValue;
         static string _cachedGeminiRefreshKey;
-
-        static bool CopyGeminiFromCache(QuotaResult res)
-        {
-            if (_lastGood == null || (!_lastGood.GeminiSessionLeft.HasValue && !_lastGood.GeminiWeeklyLeft.HasValue)) return false;
-            ApplyGeminiCache(res);
-            res.GeminiOk = false; // cached fallback, not a live check
-            return true;
-        }
 
         static string RefreshClaudeToken(string credPath, Dictionary<string, object> root, Dictionary<string, object> oauth)
         {
@@ -1064,117 +1054,16 @@ namespace AIQuotaTray
             }
         }
 
-        static string FindAgyExe()
-        {
-            string localApp = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
-            string wingetLink = Path.Combine(localApp, "Microsoft", "WinGet", "Links", "agy.exe");
-            if (File.Exists(wingetLink)) return wingetLink;
-            string wgPkgs = Path.Combine(localApp, "Microsoft", "WinGet", "Packages");
-            if (Directory.Exists(wgPkgs))
-            {
-                try
-                {
-                    foreach (string dir in Directory.GetDirectories(wgPkgs, "Google.AntigravityCLI*"))
-                    {
-                        string p = Path.Combine(dir, "agy.exe");
-                        if (File.Exists(p)) return p;
-                    }
-                }
-                catch { }
-            }
-            string pathEnv = Environment.GetEnvironmentVariable("PATH") ?? "";
-            foreach (string dir in pathEnv.Split(';'))
-            {
-                if (string.IsNullOrWhiteSpace(dir)) continue;
-                try
-                {
-                    string p = Path.Combine(dir.Trim(), "agy.exe");
-                    if (File.Exists(p)) return p;
-                }
-                catch { }
-            }
-            return null;
-        }
-
-        static bool TryFetchGeminiViaAgy(QuotaResult res)
-        {
-            try
-            {
-                // The agy CLI is only a rare last-resort fallback: never while gaming/presenting/Focus Assist,
-                // and at most once every 10 minutes. In between, the last known good values are served.
-                if (WinCred.ShouldSuppressPopups() || (DateTime.UtcNow - _lastAgyRun).TotalMinutes < 10)
-                    return CopyGeminiFromCache(res);
-                string agy = FindAgyExe();
-                if (string.IsNullOrEmpty(agy)) return false;
-                var psi = new ProcessStartInfo
-                {
-                    FileName = agy,
-                    Arguments = "usage",
-                    RedirectStandardOutput = true,
-                    RedirectStandardError = true,
-                    UseShellExecute = false,
-                    CreateNoWindow = true,
-                    WindowStyle = ProcessWindowStyle.Hidden,
-                    StandardOutputEncoding = Encoding.UTF8,
-                    StandardErrorEncoding = Encoding.UTF8
-                };
-                using (var proc = Process.Start(psi))
-                {
-                    var stdout = new StringBuilder();
-                    proc.OutputDataReceived += (s, ev) => { if (ev.Data != null) stdout.AppendLine(ev.Data); };
-                    proc.ErrorDataReceived += (s, ev) => { };
-                    proc.BeginOutputReadLine();
-                    proc.BeginErrorReadLine();
-                    bool exited = proc.WaitForExit(10000);
-                    _lastAgyRun = DateTime.UtcNow;
-                    if (!exited) { try { proc.Kill(); } catch { } return false; }
-                    proc.WaitForExit();
-                    string outText = stdout.ToString();
-                    if (proc.ExitCode != 0 || string.IsNullOrWhiteSpace(outText)) return false;
-                    foreach (string line in outText.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries))
-                    {
-                        var pctMatch = Regex.Match(line, @"(\d{1,3})\s*%");
-                        if (!pctMatch.Success) continue;
-                        int pct;
-                        if (!int.TryParse(pctMatch.Groups[1].Value, out pct)) continue;
-                        pct = Math.Max(0, Math.Min(100, pct));
-
-                        string rst = "—";
-                        var dtMatch = Regex.Match(line, @"\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}:\d{2}Z|\s+\d{2}:\d{2}\s*[+-]\d{2}(?::?\d{2})?)");
-                        if (dtMatch.Success) rst = FormatReset(dtMatch.Value);
-
-                        bool isGemini = line.IndexOf("Gemini", StringComparison.OrdinalIgnoreCase) >= 0;
-                        bool isClaude = line.IndexOf("Claude", StringComparison.OrdinalIgnoreCase) >= 0;
-                        bool is5h = line.IndexOf("Five Hour", StringComparison.OrdinalIgnoreCase) >= 0;
-                        bool is7d = line.IndexOf("Weekly", StringComparison.OrdinalIgnoreCase) >= 0;
-
-                        if (isGemini)
-                        {
-                            if (is5h) { res.GeminiSessionLeft = pct; res.GeminiSessionReset = rst; }
-                            else if (is7d) { res.GeminiWeeklyLeft = pct; res.GeminiWeeklyReset = rst; if (dtMatch.Success) res.GeminiWeeklyResetAt = dtMatch.Value; }
-                        }
-                        else if (isClaude)
-                        {
-                            if (is5h) { res.AgSessionLeft = pct; res.AgSessionReset = rst; }
-                            else if (is7d) { res.AgWeeklyLeft = pct; res.AgWeeklyReset = rst; }
-                        }
-                    }
-                    res.GeminiOk = res.GeminiSessionLeft.HasValue || res.GeminiWeeklyLeft.HasValue;
-                    if (res.GeminiOk) LastGeminiOk = true;
-                    return res.GeminiOk;
-                }
-            }
-            catch { return false; }
-        }
-
         static void FetchGemini(QuotaResult res)
         {
             try
             {
+                // Pure HTTPS only: never spawn agy.exe in the background (it always spawns conhost.exe
+                // and a detached --bg-updater child process that can flash a console window).
                 byte[] bytes = WinCred.Read("gemini:antigravity");
                 if (bytes == null || bytes.Length == 0)
                 {
-                    if (!TryFetchGeminiViaAgy(res)) res.GeminiError = "Antigravity oturumu yok";
+                    res.GeminiError = "Antigravity oturumu yok";
                     return;
                 }
 
@@ -1328,12 +1217,12 @@ namespace AIQuotaTray
                 }
 
                 res.GeminiOk = res.GeminiSessionLeft.HasValue || res.GeminiWeeklyLeft.HasValue || res.AgSessionLeft.HasValue || res.AgWeeklyLeft.HasValue;
-                if (!res.GeminiOk) res.GeminiError = "Veri alınamadı";
+                if (res.GeminiOk) LastGeminiOk = true;
+                else res.GeminiError = "Veri alınamadı";
             }
             catch
             {
-                if (!TryFetchGeminiViaAgy(res))
-                    res.GeminiError = "Antigravity oturumu yenilenmeli";
+                res.GeminiError = "Antigravity oturumu yenilenmeli";
             }
         }
     }
@@ -3078,7 +2967,7 @@ namespace AIQuotaTray
 
     static class AppUpdater
     {
-        public const string CurrentVersion = "1.0.9";
+        public const string CurrentVersion = "1.0.10";
         const string Repo = "EczaciBey/ai-quota-tray";
         static string _notifiedVersion = "";
 
