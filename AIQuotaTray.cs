@@ -498,8 +498,14 @@ namespace AIQuotaTray
         const string ClaudeRefreshUrlFallback = "https://console.anthropic.com/v1/oauth/token";
         const string ClaudeClientId = "9d1c250a-e61b-44d9-88ed-5944d1962f5e";
         const string GoogleTokenUrl = "https://oauth2.googleapis.com/token";
-        const string GoogleClientId = "1071006060591-tmhssin2h21lcre235vtolojh4g403ep.apps.googleusercontent.com";
-        static readonly string GoogleClientSecret = "GOCSPX-" + "K58FWR486LdLJ1mLB8sXC4z6qDAf";
+        static readonly string[,] GoogleOAuthClients = new[,]
+        {
+            { "1071006060591-tmhssin2h21lcre235vtolojh4g403ep.apps.googleusercontent.com", "GOCSPX-" + "K58FWR486LdLJ1mLB8sXC4z6qDAf" },
+            { "30060185654-mu1nfoqpkum2s5a2vuqm7b1l4pbpcomv.apps.googleusercontent.com",   "GOCSPX-" + "WRmA83KV1Ml6gTMW5mHzKRr0ZXSc" },
+            { "884354919052-36trc1jjb3tguiac32ov6cod268c5blh.apps.googleusercontent.com",  "GOCSPX-" + "9YQWpF7RWDC0QTdj-YxKMwR0ZtsX" },
+            { "914179992604-d1l7bnlhr5lbbhtbflmb5og94esm9cqp.apps.googleusercontent.com",  "GOCSPX-" + "E4aenoVaiK6k2_-uLB6eq7swltcD" }
+        };
+        static int _lastGoogleClientIdx = 0;
 
         static string FormatReset(string iso)
         {
@@ -919,33 +925,46 @@ namespace AIQuotaTray
         static string RefreshGoogleToken(string refreshToken, string clientId, string clientSecret)
         {
             if (string.IsNullOrEmpty(refreshToken)) return null;
-            string cid = !string.IsNullOrEmpty(clientId) ? clientId : GoogleClientId;
-            string csec = !string.IsNullOrEmpty(clientSecret) ? clientSecret : GoogleClientSecret;
-            try
+            var attempts = new List<Tuple<string, string, int>>();
+            if (!string.IsNullOrEmpty(clientId))
+                attempts.Add(Tuple.Create(clientId, clientSecret ?? "", -1));
+            int n = GoogleOAuthClients.GetLength(0);
+            for (int k = 0; k < n; k++)
             {
-                string form = "grant_type=refresh_token"
-                    + "&refresh_token=" + Uri.EscapeDataString(refreshToken)
-                    + "&client_id=" + Uri.EscapeDataString(cid)
-                    + (string.IsNullOrEmpty(csec) ? "" : "&client_secret=" + Uri.EscapeDataString(csec));
-                var headers = new Dictionary<string, string>
+                int idx = (_lastGoogleClientIdx + k) % n;
+                attempts.Add(Tuple.Create(GoogleOAuthClients[idx, 0], GoogleOAuthClients[idx, 1], idx));
+            }
+            var headers = new Dictionary<string, string>
+            {
+                { "Content-Type", "application/x-www-form-urlencoded" },
+                { "Accept", "application/json" }
+            };
+            foreach (var pair in attempts)
+            {
+                try
                 {
-                    { "Content-Type", "application/x-www-form-urlencoded" },
-                    { "Accept", "application/json" }
-                };
-                string raw = HttpRequest(GoogleTokenUrl, "POST", headers, form);
-                var resp = Dict(Json.DeserializeObject(raw));
-                string newAccess = GetVal(resp, "access_token") as string;
-                if (string.IsNullOrEmpty(newAccess)) return null;
-                var expiresIn = GetDouble(resp, "expires_in");
-                double lifeSec = (expiresIn.HasValue && expiresIn.Value > 0) ? expiresIn.Value : 3600.0;
-                _cachedGeminiToken = newAccess;
-                _cachedGeminiExpiry = DateTime.UtcNow.AddSeconds(Math.Max(60, lifeSec - 60));
-                return newAccess;
+                    string form = "grant_type=refresh_token"
+                        + "&refresh_token=" + Uri.EscapeDataString(refreshToken)
+                        + "&client_id=" + Uri.EscapeDataString(pair.Item1)
+                        + (string.IsNullOrEmpty(pair.Item2) ? "" : "&client_secret=" + Uri.EscapeDataString(pair.Item2));
+                    string raw = HttpRequest(GoogleTokenUrl, "POST", headers, form);
+                    var resp = Dict(Json.DeserializeObject(raw));
+                    string newAccess = GetVal(resp, "access_token") as string;
+                    if (string.IsNullOrEmpty(newAccess)) continue;
+                    var expiresIn = GetDouble(resp, "expires_in");
+                    double lifeSec = (expiresIn.HasValue && expiresIn.Value > 0) ? expiresIn.Value : 3600.0;
+                    _cachedGeminiToken = newAccess;
+                    _cachedGeminiExpiry = DateTime.UtcNow.AddSeconds(Math.Max(60, lifeSec - 60));
+                    if (pair.Item3 >= 0) _lastGoogleClientIdx = pair.Item3;
+                    return newAccess;
+                }
+                catch (WebException wex)
+                {
+                    if (wex.Response != null) { try { wex.Response.Close(); } catch { } }
+                }
+                catch { }
             }
-            catch
-            {
-                return null;
-            }
+            return null;
         }
 
         static void FetchClaude(QuotaResult res)
@@ -1120,13 +1139,16 @@ namespace AIQuotaTray
             {
                 var obj = Dict(Json.DeserializeObject(raw));
                 if (obj == null) return null;
-                var tokObj = Dict(GetVal(obj, "token"));
-                string access = (GetVal(tokObj, "access_token") as string) ?? (GetVal(obj, "access_token") as string);
-                string refresh = (GetVal(tokObj, "refresh_token") as string) ?? (GetVal(obj, "refresh_token") as string);
+                var tokObj = Dict(GetVal(obj, "token")) ?? Dict(GetVal(obj, "oauth2_token")) ?? Dict(GetVal(obj, "oauth_token"));
+                string access = (GetVal(tokObj, "access_token") as string) ?? (GetVal(tokObj, "accessToken") as string)
+                    ?? (GetVal(obj, "access_token") as string) ?? (GetVal(obj, "accessToken") as string);
+                string refresh = (GetVal(tokObj, "refresh_token") as string) ?? (GetVal(tokObj, "refreshToken") as string)
+                    ?? (GetVal(obj, "refresh_token") as string) ?? (GetVal(obj, "refreshToken") as string);
                 if (string.IsNullOrEmpty(access) && string.IsNullOrEmpty(refresh)) return null;
 
                 DateTime? expiryUtc = null;
-                string expStr = (GetVal(tokObj, "expiry") as string) ?? (GetVal(obj, "expiry") as string);
+                string expStr = (GetVal(tokObj, "expiry") as string) ?? (GetVal(obj, "expiry") as string)
+                    ?? (GetVal(tokObj, "expires_at") as string) ?? (GetVal(obj, "expires_at") as string);
                 DateTimeOffset expDt;
                 if (!string.IsNullOrEmpty(expStr) && DateTimeOffset.TryParse(expStr, out expDt))
                 {
@@ -1134,7 +1156,7 @@ namespace AIQuotaTray
                 }
                 else
                 {
-                    var expMs = GetDouble(tokObj, "expiry_date") ?? GetDouble(obj, "expiry_date");
+                    var expMs = GetDouble(tokObj, "expiry_date") ?? GetDouble(obj, "expiry_date") ?? GetDouble(obj, "expiresAt");
                     if (expMs.HasValue && expMs.Value > 1000000000000.0)
                         expiryUtc = new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc).AddMilliseconds(expMs.Value);
                 }
@@ -1144,8 +1166,10 @@ namespace AIQuotaTray
                     AccessToken = access,
                     RefreshToken = refresh,
                     ExpiryUtc = expiryUtc,
-                    ClientId = (GetVal(tokObj, "client_id") as string) ?? (GetVal(obj, "client_id") as string),
-                    ClientSecret = (GetVal(tokObj, "client_secret") as string) ?? (GetVal(obj, "client_secret") as string)
+                    ClientId = (GetVal(tokObj, "client_id") as string) ?? (GetVal(tokObj, "clientId") as string)
+                        ?? (GetVal(obj, "client_id") as string) ?? (GetVal(obj, "clientId") as string),
+                    ClientSecret = (GetVal(tokObj, "client_secret") as string) ?? (GetVal(tokObj, "clientSecret") as string)
+                        ?? (GetVal(obj, "client_secret") as string) ?? (GetVal(obj, "clientSecret") as string)
                 };
             }
             catch { return null; }
@@ -1230,46 +1254,53 @@ namespace AIQuotaTray
                 if (string.IsNullOrEmpty(token)) return false;
             }
 
-            string baseHost = "https://daily-cloudcode-pa.googleapis.com";
+            string[] baseHosts = new[] { "https://daily-cloudcode-pa.googleapis.com", "https://cloudcode-pa.googleapis.com" };
+            string baseHost = baseHosts[0];
             Dictionary<string, string> headers = null;
             string loadRaw = null;
-            for (int attempt = 0; attempt < 2; attempt++)
+            foreach (string host in baseHosts)
             {
-                headers = new Dictionary<string, string>
+                baseHost = host;
+                for (int attempt = 0; attempt < 2; attempt++)
                 {
-                    { "Authorization", "Bearer " + token },
-                    { "Content-Type", "application/json" },
-                    { "User-Agent", "antigravity/acp/2.0.0" }
-                };
-                try
-                {
-                    loadRaw = HttpRequest(
-                        baseHost + "/v1internal:loadCodeAssist",
-                        "POST",
-                        headers,
-                        "{\"metadata\":{\"ideType\":\"ANTIGRAVITY\",\"platform\":\"WINDOWS_AMD64\",\"pluginType\":\"GEMINI\"}}"
-                    );
-                    break;
-                }
-                catch (WebException wex)
-                {
-                    using (var hr = wex.Response as HttpWebResponse)
+                    headers = new Dictionary<string, string>
                     {
-                        if (attempt == 0 && hr != null && (hr.StatusCode == HttpStatusCode.Unauthorized || hr.StatusCode == HttpStatusCode.Forbidden))
+                        { "Authorization", "Bearer " + token },
+                        { "Content-Type", "application/json" },
+                        { "User-Agent", "antigravity/acp/2.0.0" }
+                    };
+                    try
+                    {
+                        loadRaw = HttpRequest(
+                            baseHost + "/v1internal:loadCodeAssist",
+                            "POST",
+                            headers,
+                            "{\"metadata\":{\"ideType\":\"ANTIGRAVITY\",\"platform\":\"WINDOWS_AMD64\",\"pluginType\":\"GEMINI\"}}"
+                        );
+                        break;
+                    }
+                    catch (WebException wex)
+                    {
+                        using (var hr = wex.Response as HttpWebResponse)
                         {
-                            _cachedGeminiToken = null;
-                            _cachedGeminiExpiry = DateTime.MinValue;
-                            string fresh = RefreshGoogleToken(refreshTok, cred.ClientId, cred.ClientSecret);
-                            if (!string.IsNullOrEmpty(fresh))
+                            if (attempt == 0 && hr != null && (hr.StatusCode == HttpStatusCode.Unauthorized || hr.StatusCode == HttpStatusCode.Forbidden))
                             {
-                                _cachedGeminiRefreshKey = refreshTok;
-                                token = fresh;
-                                continue;
+                                _cachedGeminiToken = null;
+                                _cachedGeminiExpiry = DateTime.MinValue;
+                                string fresh = RefreshGoogleToken(refreshTok, cred.ClientId, cred.ClientSecret);
+                                if (!string.IsNullOrEmpty(fresh))
+                                {
+                                    _cachedGeminiRefreshKey = refreshTok;
+                                    token = fresh;
+                                    continue;
+                                }
                             }
                         }
+                        break;
                     }
-                    return false;
+                    catch { break; }
                 }
+                if (!string.IsNullOrEmpty(loadRaw)) break;
             }
             if (string.IsNullOrEmpty(loadRaw)) return false;
 
@@ -3109,7 +3140,7 @@ namespace AIQuotaTray
 
     static class AppUpdater
     {
-        public const string CurrentVersion = "1.0.11";
+        public const string CurrentVersion = "1.0.12";
         const string Repo = "EczaciBey/ai-quota-tray";
         static string _notifiedVersion = "";
 

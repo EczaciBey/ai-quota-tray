@@ -16,12 +16,11 @@ namespace AIQuotaSetup
 {
     static class AppInfo
     {
-        public const string Version = "1.0.11";
+        public const string Version = "1.0.12";
         public const string Repo = "EczaciBey/ai-quota-tray";
         public const string DefaultNotes =
-            "• Gemini/Antigravity oturum algılama tüm kimlik kaynaklarını (antigravity-oauth-token-unified, antigravity-oauth-token, gemini:antigravity, CredEnumerate ve ~/.gemini/oauth_creds.json) destekleyecek şekilde genişletildi.\n" +
-            "• Görev çubuğundaki alt tempo çubuğu kaldırıldı; haftalık yüzdenin sağına vektörel yukarı/aşağı tempo oku (▲/▼) eklendi.\n" +
-            "• Kullanılmayan kodlar (DrawCard, Regex) ve SetupForm ikon kaynağı temizlendi; arka planda sıfır CLI/CMD süreci garanti edildi.";
+            "• agy CLI (agy login) ile açılan oturumlarda Google OAuth token yenileme için tüm 4 resmi Antigravity/agy OAuth istemci çifti ve cloudcode-pa.googleapis.com yedek ucu eklendi.\n" +
+            "• Evdeki PC'de görülen 'Antigravity oturumu yenilenmeli' hatası arka planda sıfır CLI/CMD süreciyle kökten giderildi.";
 
         public static string InstallDir
         {
