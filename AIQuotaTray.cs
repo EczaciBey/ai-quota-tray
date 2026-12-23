@@ -3605,7 +3605,7 @@ namespace AIQuotaTray
 
     static class AppUpdater
     {
-        public const string CurrentVersion = "1.0.22";
+        public const string CurrentVersion = "1.0.23";
         const string Repo = "EczaciBey/ai-quota-tray";
         static string _notifiedVersion = "";
 
@@ -3765,7 +3765,9 @@ namespace AIQuotaTray
         readonly Action _onRefresh;
         QuotaResult _latest = new QuotaResult();
         TcpListener _listener;
+        TcpListener _loopbackListener;
         Thread _thread;
+        Thread _loopbackThread;
         volatile bool _running;
         int _port;
         string _boundIp = "";
@@ -3824,14 +3826,59 @@ namespace AIQuotaTray
             _running = true;
             _thread = new Thread(ServerLoop) { IsBackground = true, Name = "AIQuotaMobileWeb" };
             _thread.Start();
+            _loopbackThread = new Thread(LoopbackLoop) { IsBackground = true, Name = "AIQuotaMobileLoopback" };
+            _loopbackThread.Start();
         }
 
         public void Stop()
         {
             _running = false;
             try { if (_listener != null) _listener.Stop(); } catch { }
+            try { if (_loopbackListener != null) _loopbackListener.Stop(); } catch { }
             _listener = null;
+            _loopbackListener = null;
             _boundIp = "";
+        }
+
+        void DispatchClient(TcpClient client)
+        {
+            if (!_connSem.Wait(0))
+            {
+                try
+                {
+                    using (client)
+                    using (var ns = client.GetStream())
+                        WriteResponse(ns, "503 Service Unavailable", "text/plain; charset=utf-8", "Busy");
+                }
+                catch { }
+                return;
+            }
+            Task.Run(() =>
+            {
+                try { HandleClient(client); }
+                finally { try { _connSem.Release(); } catch { } }
+            });
+        }
+
+        void LoopbackLoop()
+        {
+            // Localhost-only listener (127.0.0.1) so 'tailscale serve --https=8444 http://127.0.0.1:19876' can proxy cleanly.
+            while (_running)
+            {
+                try
+                {
+                    _loopbackListener = new TcpListener(IPAddress.Loopback, _port);
+                    _loopbackListener.Start();
+                    while (_running)
+                        DispatchClient(_loopbackListener.AcceptTcpClient());
+                }
+                catch
+                {
+                    try { if (_loopbackListener != null) _loopbackListener.Stop(); } catch { }
+                    _loopbackListener = null;
+                    for (int i = 0; i < 50 && _running; i++) Thread.Sleep(100);
+                }
+            }
         }
 
         void ServerLoop()
@@ -3851,25 +3898,7 @@ namespace AIQuotaTray
                     _listener = new TcpListener(tsIp, _port);
                     _listener.Start();
                     while (_running)
-                    {
-                        var client = _listener.AcceptTcpClient();
-                        if (!_connSem.Wait(0))
-                        {
-                            try
-                            {
-                                using (client)
-                                using (var ns = client.GetStream())
-                                    WriteResponse(ns, "503 Service Unavailable", "text/plain; charset=utf-8", "Busy");
-                            }
-                            catch { }
-                            continue;
-                        }
-                        Task.Run(() =>
-                        {
-                            try { HandleClient(client); }
-                            finally { try { _connSem.Release(); } catch { } }
-                        });
-                    }
+                        DispatchClient(_listener.AcceptTcpClient());
                 }
                 catch
                 {
@@ -3944,15 +3973,18 @@ namespace AIQuotaTray
                             headers[k] = v;
                         }
 
-                        // Strict Host validation: Tailscale IPv4 or Tailscale MagicDNS (*.ts.net)
+                        // Strict Host validation: Tailscale IPv4, 127.0.0.1 (for tailscale serve), or Tailscale MagicDNS (*.ts.net)
                         string expectedHost = _boundIp + ":" + _port;
+                        string loopbackHost = "127.0.0.1:" + _port;
                         string hostHdr;
                         bool hostOk = false;
                         bool isTsDns = false;
                         if (headers.TryGetValue("Host", out hostHdr) && !string.IsNullOrEmpty(hostHdr))
                         {
                             if (hostHdr.Equals(expectedHost, StringComparison.OrdinalIgnoreCase) ||
-                                hostHdr.Equals(_boundIp, StringComparison.OrdinalIgnoreCase))
+                                hostHdr.Equals(_boundIp, StringComparison.OrdinalIgnoreCase) ||
+                                hostHdr.Equals(loopbackHost, StringComparison.OrdinalIgnoreCase) ||
+                                hostHdr.Equals("127.0.0.1", StringComparison.OrdinalIgnoreCase))
                             {
                                 hostOk = true;
                             }
