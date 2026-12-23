@@ -16,10 +16,10 @@ namespace AIQuotaSetup
 {
     static class AppInfo
     {
-        public const string Version = "1.0.17";
+        public const string Version = "1.0.18";
         public const string Repo = "EczaciBey/ai-quota-tray";
         public const string DefaultNotes =
-            "• Claude Masaüstü (Claude Desktop) yerel plan-usage-history.json okuyucu eklendi: CLI OAuth token süresi dolsa veya /api/oauth/usage 429 verse bile sıfır API isteğiyle canlı 5s/7g Claude kotası okunur.";
+            "• Claude Desktop yerel geçmiş (plan-usage-history.json) tazelik eşiği 15 dk yapıldı: eski veri artık yanlışlıkla 'Aktif' olarak gösterilmez, CLI oturumu dolduysa net uyarı verir.";
 
         public static string InstallDir
         {

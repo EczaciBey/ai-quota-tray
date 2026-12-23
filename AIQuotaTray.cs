@@ -1147,7 +1147,7 @@ namespace AIQuotaTray
                 if (tMs.HasValue)
                 {
                     var sampleUtc = new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc).AddMilliseconds(tMs.Value);
-                    if ((DateTime.UtcNow - sampleUtc).TotalHours > 12) return false;
+                    if ((DateTime.UtcNow - sampleUtc).TotalMinutes > 15) return false;
                 }
 
                 var u = Dict(GetVal(last, "u"));
@@ -3540,7 +3540,7 @@ namespace AIQuotaTray
 
     static class AppUpdater
     {
-        public const string CurrentVersion = "1.0.17";
+        public const string CurrentVersion = "1.0.18";
         const string Repo = "EczaciBey/ai-quota-tray";
         static string _notifiedVersion = "";
 
