@@ -16,11 +16,10 @@ namespace AIQuotaSetup
 {
     static class AppInfo
     {
-        public const string Version = "1.0.20";
+        public const string Version = "1.0.21";
         public const string Repo = "EczaciBey/ai-quota-tray";
         public const string DefaultNotes =
-            "• Telefondan takip için dahili Mobil Web (PWA) ekranı eklendi (port 19876 — Tailscale ayarlarına dokunmaz, Eczanem Cepte ile çakışmaz).\n" +
-            "• Ayarlar penceresinden Mobil Web açılıp kapatılabilir ve Tailscale/yerel ağ adresi tek tıkla kopyalanabilir.";
+            "• Mobil Web sunucusu güvenlik sertleştirmesi: yalnızca Tailscale IPv4 adresine bağlanır (0.0.0.0 asla kullanılmaz), Host/Origin doğrulaması, X-AIQuota-Action başlığı, 60 sn yenileme soğuma süresi, 8 KB boyut sınırı, 5 sn zaman aşımı ve max 8 eşzamanlı bağlantı sınırı.";
 
         public static string InstallDir
         {

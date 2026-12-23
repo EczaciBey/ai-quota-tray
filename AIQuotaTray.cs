@@ -3605,7 +3605,7 @@ namespace AIQuotaTray
 
     static class AppUpdater
     {
-        public const string CurrentVersion = "1.0.20";
+        public const string CurrentVersion = "1.0.21";
         const string Repo = "EczaciBey/ai-quota-tray";
         static string _notifiedVersion = "";
 
@@ -3755,24 +3755,29 @@ namespace AIQuotaTray
 
     class MobileWebServer : IDisposable
     {
+        const int MaxRequestBytes = 8192;
+        const int MaxConcurrentConnections = 8;
+        const int RefreshCooldownSeconds = 60;
+
         readonly object _sync = new object();
         readonly JavaScriptSerializer _ser = new JavaScriptSerializer();
+        readonly SemaphoreSlim _connSem = new SemaphoreSlim(MaxConcurrentConnections, MaxConcurrentConnections);
         readonly Action _onRefresh;
         QuotaResult _latest = new QuotaResult();
         TcpListener _listener;
         Thread _thread;
         volatile bool _running;
         int _port;
+        string _boundIp = "";
+        DateTime _lastRefreshUtc = DateTime.MinValue;
 
         public MobileWebServer(Action onRefresh)
         {
             _onRefresh = onRefresh;
         }
 
-        public static string GetDisplayUrl(int port)
+        public static IPAddress FindTailscaleIPv4()
         {
-            string tsIp = null;
-            string lanIp = null;
             try
             {
                 foreach (var ni in NetworkInterface.GetAllNetworkInterfaces())
@@ -3784,18 +3789,19 @@ namespace AIQuotaTray
                         byte[] b = ua.Address.GetAddressBytes();
                         // Tailscale CGNAT range: 100.64.0.0/10
                         if (b[0] == 100 && b[1] >= 64 && b[1] <= 127)
-                        {
-                            tsIp = ua.Address.ToString();
-                            break;
-                        }
-                        if (lanIp == null && (b[0] == 192 && b[1] == 168 || b[0] == 10))
-                            lanIp = ua.Address.ToString();
+                            return ua.Address;
                     }
-                    if (tsIp != null) break;
                 }
             }
             catch { }
-            return "http://" + (tsIp ?? lanIp ?? "127.0.0.1") + ":" + port;
+            return null;
+        }
+
+        public static string GetDisplayUrl(int port)
+        {
+            var ts = FindTailscaleIPv4();
+            if (ts != null) return "http://" + ts + ":" + port;
+            return "Tailscale bekleniyor (:" + port + ")";
         }
 
         public void UpdateData(QuotaResult res)
@@ -3814,19 +3820,10 @@ namespace AIQuotaTray
 
         void Start(int port)
         {
-            try
-            {
-                _port = port;
-                _listener = new TcpListener(IPAddress.Any, port);
-                _listener.Start();
-                _running = true;
-                _thread = new Thread(AcceptLoop) { IsBackground = true, Name = "AIQuotaMobileWeb" };
-                _thread.Start();
-            }
-            catch
-            {
-                Stop();
-            }
+            _port = port;
+            _running = true;
+            _thread = new Thread(ServerLoop) { IsBackground = true, Name = "AIQuotaMobileWeb" };
+            _thread.Start();
         }
 
         public void Stop()
@@ -3834,20 +3831,52 @@ namespace AIQuotaTray
             _running = false;
             try { if (_listener != null) _listener.Stop(); } catch { }
             _listener = null;
+            _boundIp = "";
         }
 
-        void AcceptLoop()
+        void ServerLoop()
         {
+            // Bind ONLY to Tailscale IPv4; if Tailscale is not ready yet, wait and retry — NEVER bind 0.0.0.0.
             while (_running)
             {
+                IPAddress tsIp = FindTailscaleIPv4();
+                if (tsIp == null)
+                {
+                    for (int i = 0; i < 50 && _running; i++) Thread.Sleep(100);
+                    continue;
+                }
                 try
                 {
-                    var client = _listener.AcceptTcpClient();
-                    Task.Run(() => HandleClient(client));
+                    _boundIp = tsIp.ToString();
+                    _listener = new TcpListener(tsIp, _port);
+                    _listener.Start();
+                    while (_running)
+                    {
+                        var client = _listener.AcceptTcpClient();
+                        if (!_connSem.Wait(0))
+                        {
+                            try
+                            {
+                                using (client)
+                                using (var ns = client.GetStream())
+                                    WriteResponse(ns, "503 Service Unavailable", "text/plain; charset=utf-8", "Busy");
+                            }
+                            catch { }
+                            continue;
+                        }
+                        Task.Run(() =>
+                        {
+                            try { HandleClient(client); }
+                            finally { try { _connSem.Release(); } catch { } }
+                        });
+                    }
                 }
                 catch
                 {
-                    if (!_running) break;
+                    try { if (_listener != null) _listener.Stop(); } catch { }
+                    _listener = null;
+                    _boundIp = "";
+                    for (int i = 0; i < 50 && _running; i++) Thread.Sleep(100);
                 }
             }
         }
@@ -3862,32 +3891,118 @@ namespace AIQuotaTray
                     client.SendTimeout = 5000;
                     using (var ns = client.GetStream())
                     {
-                        byte[] buf = new byte[2048];
-                        int n = ns.Read(buf, 0, buf.Length);
-                        if (n <= 0) return;
-                        string req = Encoding.ASCII.GetString(buf, 0, n);
-                        string firstLine = req.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries)[0];
-                        string[] parts = firstLine.Split(' ');
-                        string method = parts.Length > 0 ? parts[0].ToUpperInvariant() : "GET";
-                        string path = parts.Length > 1 ? parts[1] : "/";
+                        // Read up to 8 KB max (header + small body) with 5s timeout
+                        byte[] buf = new byte[MaxRequestBytes + 1];
+                        int total = 0;
+                        int headerEnd = -1;
+                        while (total < buf.Length)
+                        {
+                            int n = ns.Read(buf, total, buf.Length - total);
+                            if (n <= 0) break;
+                            total += n;
+                            if (total > MaxRequestBytes)
+                            {
+                                WriteResponse(ns, "413 Payload Too Large", "text/plain; charset=utf-8", "Payload Too Large");
+                                return;
+                            }
+                            string soFar = Encoding.ASCII.GetString(buf, 0, total);
+                            headerEnd = soFar.IndexOf("\r\n\r\n", StringComparison.Ordinal);
+                            if (headerEnd >= 0) break;
+                        }
+                        if (total <= 0 || headerEnd < 0)
+                        {
+                            WriteResponse(ns, "400 Bad Request", "text/plain; charset=utf-8", "Bad Request");
+                            return;
+                        }
+
+                        string headerText = Encoding.ASCII.GetString(buf, 0, headerEnd);
+                        string[] lines = headerText.Split(new[] { "\r\n" }, StringSplitOptions.None);
+                        if (lines.Length == 0)
+                        {
+                            WriteResponse(ns, "400 Bad Request", "text/plain; charset=utf-8", "Bad Request");
+                            return;
+                        }
+
+                        string[] reqParts = lines[0].Split(' ');
+                        if (reqParts.Length < 2)
+                        {
+                            WriteResponse(ns, "400 Bad Request", "text/plain; charset=utf-8", "Bad Request");
+                            return;
+                        }
+                        string method = reqParts[0].ToUpperInvariant();
+                        string path = reqParts[1];
                         int qIdx = path.IndexOf('?');
                         if (qIdx >= 0) path = path.Substring(0, qIdx);
 
-                        if (path == "/api/quota")
+                        var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                        for (int i = 1; i < lines.Length; i++)
+                        {
+                            int colon = lines[i].IndexOf(':');
+                            if (colon <= 0) continue;
+                            string k = lines[i].Substring(0, colon).Trim();
+                            string v = lines[i].Substring(colon + 1).Trim();
+                            headers[k] = v;
+                        }
+
+                        // Strict Host validation (prevents DNS rebinding)
+                        string expectedHost = _boundIp + ":" + _port;
+                        string hostHdr;
+                        if (!headers.TryGetValue("Host", out hostHdr) ||
+                            (!hostHdr.Equals(expectedHost, StringComparison.OrdinalIgnoreCase) &&
+                             !hostHdr.Equals(_boundIp, StringComparison.OrdinalIgnoreCase)))
+                        {
+                            WriteResponse(ns, "403 Forbidden", "text/plain; charset=utf-8", "Forbidden");
+                            return;
+                        }
+
+                        // Strict Origin validation when Origin header is present (no CORS allowed)
+                        string expectedOrigin = "http://" + expectedHost;
+                        string originHdr;
+                        bool hasOrigin = headers.TryGetValue("Origin", out originHdr) && !string.IsNullOrEmpty(originHdr);
+                        if (hasOrigin && !originHdr.Equals(expectedOrigin, StringComparison.OrdinalIgnoreCase))
+                        {
+                            WriteResponse(ns, "403 Forbidden", "text/plain; charset=utf-8", "Forbidden");
+                            return;
+                        }
+
+                        if (path == "/api/quota" && method == "GET")
                         {
                             WriteResponse(ns, "200 OK", "application/json; charset=utf-8", BuildQuotaJson());
                         }
-                        else if (path == "/api/refresh" && (method == "POST" || method == "GET"))
+                        else if (path == "/api/refresh")
                         {
+                            if (method != "POST")
+                            {
+                                WriteResponse(ns, "405 Method Not Allowed", "text/plain; charset=utf-8", "Method Not Allowed");
+                                return;
+                            }
+                            string actionHdr;
+                            if (!hasOrigin || !headers.TryGetValue("X-AIQuota-Action", out actionHdr) ||
+                                !actionHdr.Equals("refresh", StringComparison.Ordinal))
+                            {
+                                WriteResponse(ns, "403 Forbidden", "text/plain; charset=utf-8", "Forbidden");
+                                return;
+                            }
+                            lock (_sync)
+                            {
+                                double elapsed = (DateTime.UtcNow - _lastRefreshUtc).TotalSeconds;
+                                if (elapsed < RefreshCooldownSeconds)
+                                {
+                                    int wait = Math.Max(1, (int)Math.Ceiling(RefreshCooldownSeconds - elapsed));
+                                    WriteResponse(ns, "429 Too Many Requests", "application/json; charset=utf-8", "{\"ok\":false,\"retryAfter\":" + wait + "}");
+                                    return;
+                                }
+                                _lastRefreshUtc = DateTime.UtcNow;
+                            }
                             if (_onRefresh != null) _onRefresh();
                             WriteResponse(ns, "200 OK", "application/json; charset=utf-8", "{\"ok\":true}");
                         }
-                        else if (path == "/manifest.json")
+                        else if (path == "/manifest.json" && method == "GET")
                         {
                             string mf = "{\"name\":\"AI Quota\",\"short_name\":\"AI Quota\",\"start_url\":\"/\",\"display\":\"standalone\",\"background_color\":\"#14171f\",\"theme_color\":\"#14171f\"}";
                             WriteResponse(ns, "200 OK", "application/manifest+json; charset=utf-8", mf);
                         }
-                        else if (path == "/" || path == "/index.html")
+                        else if ((path == "/" || path == "/index.html") && method == "GET")
                         {
                             WriteResponse(ns, "200 OK", "text/html; charset=utf-8", MobileHtml);
                         }
@@ -3908,6 +4023,8 @@ namespace AIQuotaTray
                 + "Content-Type: " + contentType + "\r\n"
                 + "Content-Length: " + bodyBytes.Length + "\r\n"
                 + "Cache-Control: no-store\r\n"
+                + "X-Content-Type-Options: nosniff\r\n"
+                + "X-Frame-Options: DENY\r\n"
                 + "Connection: close\r\n\r\n";
             byte[] hdrBytes = Encoding.ASCII.GetBytes(hdr);
             ns.Write(hdrBytes, 0, hdrBytes.Length);
@@ -3949,7 +4066,11 @@ namespace AIQuotaTray
             return _ser.Serialize(d);
         }
 
-        public void Dispose() { Stop(); }
+        public void Dispose()
+        {
+            Stop();
+            try { _connSem.Dispose(); } catch { }
+        }
 
         const string MobileHtml = @"<!doctype html>
 <html lang='tr'>
@@ -4044,11 +4165,19 @@ function render(d){
   document.getElementById('ver').textContent='v'+(d.version||'');
 }
 async function load(){
-  try{var r=await fetch('/api/quota');render(await r.json());}catch(e){}
+  try{var r=await fetch('/api/quota');if(r.ok)render(await r.json());}catch(e){}
 }
 async function doRefresh(){
   var btn=document.getElementById('btnRef');btn.textContent='...';
-  try{await fetch('/api/refresh',{method:'POST'});}catch(e){}
+  try{
+    var r=await fetch('/api/refresh',{method:'POST',headers:{'X-AIQuota-Action':'refresh'}});
+    if(r.status===429){
+      var j=await r.json();
+      btn.textContent=(j.retryAfter||60)+'s bekle';
+      setTimeout(()=>{btn.textContent='↻ Yenile';},2000);
+      return;
+    }
+  }catch(e){}
   setTimeout(async()=>{await load();btn.textContent='↻ Yenile';},2500);
 }
 load();setInterval(load,30000);
