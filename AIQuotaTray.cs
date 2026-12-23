@@ -1094,12 +1094,105 @@ namespace AIQuotaTray
             return null;
         }
 
+        static string FindClaudeDesktopHistoryPath()
+        {
+            string best = null;
+            DateTime bestWrite = DateTime.MinValue;
+            Action<string> check = p =>
+            {
+                try
+                {
+                    if (!File.Exists(p)) return;
+                    DateTime wt = File.GetLastWriteTimeUtc(p);
+                    if (wt > bestWrite) { bestWrite = wt; best = p; }
+                }
+                catch { }
+            };
+            string localApp = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+            string cdRoot = Path.Combine(localApp, "Claude-Data");
+            if (Directory.Exists(cdRoot))
+            {
+                try
+                {
+                    foreach (string dir in Directory.GetDirectories(cdRoot))
+                        check(Path.Combine(dir, "plan-usage-history.json"));
+                }
+                catch { }
+            }
+            string appData = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
+            check(Path.Combine(appData, "Claude", "plan-usage-history.json"));
+            return best;
+        }
+
+        static bool TryFetchClaudeFromDesktopHistory(QuotaResult res)
+        {
+            try
+            {
+                string histPath = FindClaudeDesktopHistoryPath();
+                if (string.IsNullOrEmpty(histPath)) return false;
+                string raw = File.ReadAllText(histPath, Encoding.UTF8);
+                var root = Dict(Json.DeserializeObject(raw));
+                var samples = GetVal(root, "samples") as IEnumerable;
+                if (samples == null) return false;
+
+                Dictionary<string, object> last = null;
+                foreach (var sObj in samples)
+                {
+                    var d = Dict(sObj);
+                    if (d != null) last = d;
+                }
+                if (last == null) return false;
+
+                var tMs = GetDouble(last, "t");
+                if (tMs.HasValue)
+                {
+                    var sampleUtc = new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc).AddMilliseconds(tMs.Value);
+                    if ((DateTime.UtcNow - sampleUtc).TotalHours > 12) return false;
+                }
+
+                var u = Dict(GetVal(last, "u"));
+                if (u == null) return false;
+                var fh = GetDouble(u, "fh");
+                var sd = GetDouble(u, "sd");
+                if (!fh.HasValue && !sd.HasValue) return false;
+
+                if (fh.HasValue)
+                    res.ClaudeSessionLeft = Math.Max(0, Math.Min(100, (int)Math.Round(100.0 - fh.Value)));
+                if (sd.HasValue)
+                    res.ClaudeWeeklyLeft = Math.Max(0, Math.Min(100, (int)Math.Round(100.0 - sd.Value)));
+
+                // Keep last known plan name, weekly reset time, and banked reset credits from cache
+                if (_lastGood != null)
+                {
+                    if (!string.IsNullOrEmpty(_lastGood.ClaudePlan)) res.ClaudePlan = _lastGood.ClaudePlan;
+                    if (!string.IsNullOrWhiteSpace(_lastGood.ClaudeWeeklyResetAt))
+                    {
+                        res.ClaudeWeeklyResetAt = _lastGood.ClaudeWeeklyResetAt;
+                        res.ClaudeWeeklyReset = FormatReset(_lastGood.ClaudeWeeklyResetAt);
+                    }
+                    if (_lastGood.ClaudeResetCredits.HasValue)
+                    {
+                        res.ClaudeResetCredits = _lastGood.ClaudeResetCredits;
+                        res.ClaudeResetExpiry = _lastGood.ClaudeResetExpiry;
+                    }
+                }
+                res.ClaudeOk = true;
+                return true;
+            }
+            catch { return false; }
+        }
+
         static void FetchClaude(QuotaResult res)
         {
             try
             {
                 string path = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".claude", ".credentials.json");
-                if (!File.Exists(path)) { res.ClaudeError = "Oturum yok"; return; }
+                if (!File.Exists(path))
+                {
+                    if (TryFetchClaudeFromDesktopHistory(res)) return;
+                    res.ClaudeError = "Oturum yok";
+                    return;
+                }
 
                 // If Claude CLI/Desktop refreshed .credentials.json externally, clear refresh-induced 429/expired state
                 DateTime credWrite = File.GetLastWriteTimeUtc(path);
@@ -1117,6 +1210,7 @@ namespace AIQuotaTray
 
                 if (_claudeRefreshExpired)
                 {
+                    if (TryFetchClaudeFromDesktopHistory(res)) return;
                     res.ClaudeError = "Oturum süresi doldu (tekrar giriş)";
                     return;
                 }
@@ -1125,6 +1219,7 @@ namespace AIQuotaTray
                 if ((DateTime.UtcNow - _lastClaudePollUtc).TotalMinutes < 5 && _lastGood != null &&
                     (_lastGood.ClaudeSessionLeft.HasValue || _lastGood.ClaudeWeeklyLeft.HasValue))
                 {
+                    if (TryFetchClaudeFromDesktopHistory(res)) return;
                     ApplyClaudeCache(res);
                     res.ClaudeOk = true;
                     return;
@@ -1133,7 +1228,12 @@ namespace AIQuotaTray
                 var root = Dict(Json.DeserializeObject(File.ReadAllText(path, Encoding.UTF8)));
                 var oauth = Dict(GetVal(root, "claudeAiOauth"));
                 string token = GetVal(oauth, "accessToken") as string;
-                if (string.IsNullOrEmpty(token)) { res.ClaudeError = "Token eksik"; return; }
+                if (string.IsNullOrEmpty(token))
+                {
+                    if (TryFetchClaudeFromDesktopHistory(res)) return;
+                    res.ClaudeError = "Token eksik";
+                    return;
+                }
 
                 string sub = GetVal(oauth, "subscriptionType") as string;
                 if (!string.IsNullOrEmpty(sub))
@@ -1151,19 +1251,22 @@ namespace AIQuotaTray
                     }
                     else if (_claudeRefreshExpired)
                     {
+                        if (TryFetchClaudeFromDesktopHistory(res)) return;
                         res.ClaudeError = "Oturum süresi doldu (tekrar giriş)";
                         return;
                     }
                     else if (DateTime.UtcNow < _claudeBackoffUntil)
                     {
+                        if (TryFetchClaudeFromDesktopHistory(res)) return;
                         res.ClaudeError = FormatClaudeBackoffError();
                         return;
                     }
                 }
 
-                // If /api/oauth/usage is in 429 cooldown, read unified ratelimit headers from /v1/messages instead!
+                // If /api/oauth/usage is in 429 cooldown, try Desktop history first, then /v1/messages headers
                 if (DateTime.UtcNow < _claudeBackoffUntil)
                 {
+                    if (TryFetchClaudeFromDesktopHistory(res)) return;
                     if (!_claudeBackoffFromRefresh && TryFetchClaudeViaMessageHeaders(token, res))
                         return;
                     res.ClaudeError = FormatClaudeBackoffError();
@@ -1191,6 +1294,7 @@ namespace AIQuotaTray
                             if (hr != null && (int)hr.StatusCode == 429)
                             {
                                 ApplyClaude429Backoff(hr, false);
+                                if (TryFetchClaudeFromDesktopHistory(res)) return;
                                 if (TryFetchClaudeViaMessageHeaders(token, res)) return;
                                 res.ClaudeError = FormatClaudeBackoffError();
                                 return;
@@ -1199,6 +1303,7 @@ namespace AIQuotaTray
                             {
                                 string fresh = RefreshClaudeToken(path, root, oauth);
                                 if (!string.IsNullOrEmpty(fresh)) { token = fresh; continue; }
+                                if (TryFetchClaudeFromDesktopHistory(res)) return;
                                 if (_claudeRefreshExpired)
                                 {
                                     res.ClaudeError = "Oturum süresi doldu (tekrar giriş)";
@@ -1279,7 +1384,8 @@ namespace AIQuotaTray
             }
             catch
             {
-                res.ClaudeError = "Bağlantı / oturum hatası";
+                if (!TryFetchClaudeFromDesktopHistory(res))
+                    res.ClaudeError = "Bağlantı / oturum hatası";
             }
         }
 
@@ -3434,7 +3540,7 @@ namespace AIQuotaTray
 
     static class AppUpdater
     {
-        public const string CurrentVersion = "1.0.16";
+        public const string CurrentVersion = "1.0.17";
         const string Repo = "EczaciBey/ai-quota-tray";
         static string _notifiedVersion = "";
 

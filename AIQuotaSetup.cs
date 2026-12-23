@@ -16,11 +16,10 @@ namespace AIQuotaSetup
 {
     static class AppInfo
     {
-        public const string Version = "1.0.16";
+        public const string Version = "1.0.17";
         public const string Repo = "EczaciBey/ai-quota-tray";
         public const string DefaultNotes =
-            "• Claude /v1/oauth/token yenilemesine User-Agent (claude-cli/2.1.354) eklendi: süresi dolan refresh token artık sahte 'Hız sınırı' yerine gerçek 'Oturum süresi doldu (tekrar giriş)' olarak bildirilir.\n" +
-            "• /api/oauth/usage 429 verdiğinde bile /v1/messages yanıt başlıklarından (anthropic-ratelimit-unified-5h/7d-utilization) canlı 5s/7g kota okuma yedeği eklendi.";
+            "• Claude Masaüstü (Claude Desktop) yerel plan-usage-history.json okuyucu eklendi: CLI OAuth token süresi dolsa veya /api/oauth/usage 429 verse bile sıfır API isteğiyle canlı 5s/7g Claude kotası okunur.";
 
         public static string InstallDir
         {
