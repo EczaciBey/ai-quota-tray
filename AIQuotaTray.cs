@@ -3605,7 +3605,7 @@ namespace AIQuotaTray
 
     static class AppUpdater
     {
-        public const string CurrentVersion = "1.0.21";
+        public const string CurrentVersion = "1.0.22";
         const string Repo = "EczaciBey/ai-quota-tray";
         static string _notifiedVersion = "";
 
@@ -3944,22 +3944,37 @@ namespace AIQuotaTray
                             headers[k] = v;
                         }
 
-                        // Strict Host validation (prevents DNS rebinding)
+                        // Strict Host validation: Tailscale IPv4 or Tailscale MagicDNS (*.ts.net)
                         string expectedHost = _boundIp + ":" + _port;
                         string hostHdr;
-                        if (!headers.TryGetValue("Host", out hostHdr) ||
-                            (!hostHdr.Equals(expectedHost, StringComparison.OrdinalIgnoreCase) &&
-                             !hostHdr.Equals(_boundIp, StringComparison.OrdinalIgnoreCase)))
+                        bool hostOk = false;
+                        bool isTsDns = false;
+                        if (headers.TryGetValue("Host", out hostHdr) && !string.IsNullOrEmpty(hostHdr))
+                        {
+                            if (hostHdr.Equals(expectedHost, StringComparison.OrdinalIgnoreCase) ||
+                                hostHdr.Equals(_boundIp, StringComparison.OrdinalIgnoreCase))
+                            {
+                                hostOk = true;
+                            }
+                            else if (Regex.IsMatch(hostHdr, @"^[a-z0-9][a-z0-9.-]*\.ts\.net(:\d{2,5})?$", RegexOptions.IgnoreCase))
+                            {
+                                hostOk = true;
+                                isTsDns = true;
+                            }
+                        }
+                        if (!hostOk)
                         {
                             WriteResponse(ns, "403 Forbidden", "text/plain; charset=utf-8", "Forbidden");
                             return;
                         }
 
                         // Strict Origin validation when Origin header is present (no CORS allowed)
-                        string expectedOrigin = "http://" + expectedHost;
+                        string expectedOrigin = isTsDns ? ("https://" + hostHdr) : ("http://" + expectedHost);
                         string originHdr;
                         bool hasOrigin = headers.TryGetValue("Origin", out originHdr) && !string.IsNullOrEmpty(originHdr);
-                        if (hasOrigin && !originHdr.Equals(expectedOrigin, StringComparison.OrdinalIgnoreCase))
+                        if (hasOrigin &&
+                            !originHdr.Equals(expectedOrigin, StringComparison.OrdinalIgnoreCase) &&
+                            !originHdr.Equals("http://" + expectedHost, StringComparison.OrdinalIgnoreCase))
                         {
                             WriteResponse(ns, "403 Forbidden", "text/plain; charset=utf-8", "Forbidden");
                             return;

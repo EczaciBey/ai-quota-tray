@@ -16,10 +16,10 @@ namespace AIQuotaSetup
 {
     static class AppInfo
     {
-        public const string Version = "1.0.21";
+        public const string Version = "1.0.22";
         public const string Repo = "EczaciBey/ai-quota-tray";
         public const string DefaultNotes =
-            "• Mobil Web sunucusu güvenlik sertleştirmesi: yalnızca Tailscale IPv4 adresine bağlanır (0.0.0.0 asla kullanılmaz), Host/Origin doğrulaması, X-AIQuota-Action başlığı, 60 sn yenileme soğuma süresi, 8 KB boyut sınırı, 5 sn zaman aşımı ve max 8 eşzamanlı bağlantı sınırı.";
+            "• Mobil Web sunucusuna Tailscale Serve HTTPS (*.ts.net) Host/Origin desteği eklendi (sıkı doğrulama ve CORS engeli korunarak).";
 
         public static string InstallDir
         {
