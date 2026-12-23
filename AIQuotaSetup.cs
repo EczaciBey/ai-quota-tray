@@ -16,11 +16,12 @@ namespace AIQuotaSetup
 {
     static class AppInfo
     {
-        public const string Version = "1.0.14";
+        public const string Version = "1.0.15";
         public const string Repo = "EczaciBey/ai-quota-tray";
         public const string DefaultNotes =
-            "• Evdeki PC'de %100/%100 gösteren aicode.googleapis.com ucu kaldırıldı; doğrudan HTTPS (daily-cloudcode-pa) başarısız olursa AGY_CLI_DISABLE_AUTO_UPDATE=1 ile sessiz agy usage yedeği çalışır.\n" +
-            "• AGY_CLI_DISABLE_AUTO_UPDATE=1 sayesinde agy.exe artık --bg-updater alt süreci ve anlık siyah CMD penceresi açmaz.";
+            "• Claude hız sınırı (429) kısır döngüsü çözüldü: Retry-After başlığına tam uyum (60 dk'ya kadar), üstel bekleme (5→10→20→30 dk), 429'da yedek yenileme ucunu tekrar vurmayı bırakma.\n" +
+            "• Claude otomatik sorgu sıklığı en az 5 dk ile sınırlandırıldı (manuel Yenile anında sorgular) ve Claude CLI/Desktop token yenilediğinde bekleme otomatik temizlenir.\n" +
+            "• Detay panelinde kalan bekleme süresi 'Hız sınırı (X dk)' olarak gösterilir.";
 
         public static string InstallDir
         {

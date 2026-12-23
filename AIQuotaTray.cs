@@ -853,14 +853,47 @@ namespace AIQuotaTray
         public static void ClearBackoff()
         {
             _claudeBackoffUntil = DateTime.MinValue;
+            _claude429Streak = 0;
+            _lastClaudePollUtc = DateTime.MinValue;
             _lastAgyRun = DateTime.MinValue;
             _cachedGeminiToken = null;
             _cachedGeminiExpiry = DateTime.MinValue;
             _cachedGeminiRefreshKey = null;
         }
 
+        static int _claude429Streak = 0;
+        static DateTime _lastClaudePollUtc = DateTime.MinValue;
+        static DateTime _lastClaudeCredWriteUtc = DateTime.MinValue;
+        static bool _claudeBackoffFromRefresh = false;
         static DateTime _lastAgyRun = DateTime.MinValue;
         static string _cachedGeminiRefreshKey;
+
+        static void ApplyClaude429Backoff(HttpWebResponse hr, bool fromRefresh)
+        {
+            _claude429Streak = Math.Min(6, _claude429Streak + 1);
+            int waitSec = 0;
+            if (hr != null)
+            {
+                string ra = hr.Headers["Retry-After"];
+                int parsed;
+                if (!string.IsNullOrEmpty(ra) && int.TryParse(ra, out parsed) && parsed > 0)
+                    waitSec = Math.Max(60, Math.Min(3600, parsed + 5));
+            }
+            if (waitSec == 0)
+            {
+                // Exponential backoff: 5m -> 10m -> 20m -> 30m
+                int[] steps = new[] { 300, 600, 1200, 1800 };
+                waitSec = steps[Math.Min(_claude429Streak - 1, steps.Length - 1)];
+            }
+            _claudeBackoffUntil = DateTime.UtcNow.AddSeconds(waitSec);
+            _claudeBackoffFromRefresh = fromRefresh;
+        }
+
+        static string FormatClaudeBackoffError()
+        {
+            int remMin = Math.Max(1, (int)Math.Ceiling((_claudeBackoffUntil - DateTime.UtcNow).TotalMinutes));
+            return "Hız sınırı (" + remMin + " dk)";
+        }
 
         static string RefreshClaudeToken(string credPath, Dictionary<string, object> root, Dictionary<string, object> oauth)
         {
@@ -880,7 +913,6 @@ namespace AIQuotaTray
                 { "Accept", "application/json" }
             };
 
-            bool saw429 = false;
             foreach (string url in new[] { ClaudeRefreshUrlPrimary, ClaudeRefreshUrlFallback })
             {
                 try
@@ -907,21 +939,28 @@ namespace AIQuotaTray
                         File.WriteAllText(tmp, Json.Serialize(root), new UTF8Encoding(false));
                         File.Copy(tmp, credPath, true);
                         File.Delete(tmp);
+                        _lastClaudeCredWriteUtc = File.GetLastWriteTimeUtc(credPath);
                     }
                     catch { }
                     _claudeBackoffUntil = DateTime.MinValue;
+                    _claude429Streak = 0;
+                    _claudeBackoffFromRefresh = false;
                     return newAccess;
                 }
                 catch (WebException wex)
                 {
                     using (var hr = wex.Response as HttpWebResponse)
                     {
-                        if (hr != null && (int)hr.StatusCode == 429) saw429 = true;
+                        if (hr != null && (int)hr.StatusCode == 429)
+                        {
+                            // Both endpoints share Anthropic's OAuth rate-limit bucket; stop immediately on 429.
+                            ApplyClaude429Backoff(hr, true);
+                            return null;
+                        }
                     }
                 }
                 catch { }
             }
-            if (saw429) _claudeBackoffUntil = DateTime.UtcNow.AddSeconds(180);
             return null;
         }
 
@@ -972,15 +1011,36 @@ namespace AIQuotaTray
 
         static void FetchClaude(QuotaResult res)
         {
-            if (DateTime.UtcNow < _claudeBackoffUntil)
-            {
-                res.ClaudeError = "Hız sınırı (bekleniyor)";
-                return;
-            }
             try
             {
                 string path = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".claude", ".credentials.json");
                 if (!File.Exists(path)) { res.ClaudeError = "Oturum yok"; return; }
+
+                // If Claude CLI/Desktop refreshed .credentials.json externally, clear refresh-induced 429 backoff
+                DateTime credWrite = File.GetLastWriteTimeUtc(path);
+                if (_claudeBackoffFromRefresh && credWrite > _lastClaudeCredWriteUtc)
+                {
+                    _claudeBackoffUntil = DateTime.MinValue;
+                    _claude429Streak = 0;
+                    _claudeBackoffFromRefresh = false;
+                }
+                _lastClaudeCredWriteUtc = credWrite;
+
+                if (DateTime.UtcNow < _claudeBackoffUntil)
+                {
+                    res.ClaudeError = FormatClaudeBackoffError();
+                    return;
+                }
+
+                // Respect Anthropic's strict /api/oauth/usage rate limit: at most once every 5 minutes automatically
+                if ((DateTime.UtcNow - _lastClaudePollUtc).TotalMinutes < 5 && _lastGood != null &&
+                    (_lastGood.ClaudeSessionLeft.HasValue || _lastGood.ClaudeWeeklyLeft.HasValue))
+                {
+                    ApplyClaudeCache(res);
+                    res.ClaudeOk = true;
+                    return;
+                }
+
                 var root = Dict(Json.DeserializeObject(File.ReadAllText(path, Encoding.UTF8)));
                 var oauth = Dict(GetVal(root, "claudeAiOauth"));
                 string token = GetVal(oauth, "accessToken") as string;
@@ -1002,7 +1062,7 @@ namespace AIQuotaTray
                     }
                     else if (DateTime.UtcNow < _claudeBackoffUntil)
                     {
-                        res.ClaudeError = "Hız sınırı (bekleniyor)";
+                        res.ClaudeError = FormatClaudeBackoffError();
                         return;
                     }
                 }
@@ -1027,19 +1087,19 @@ namespace AIQuotaTray
                         {
                             if (hr != null && (int)hr.StatusCode == 429)
                             {
-                                int waitSec = 180;
-                                string ra = hr.Headers["Retry-After"];
-                                int parsed;
-                                if (!string.IsNullOrEmpty(ra) && int.TryParse(ra, out parsed) && parsed > 0)
-                                    waitSec = Math.Max(60, Math.Min(600, parsed));
-                                _claudeBackoffUntil = DateTime.UtcNow.AddSeconds(waitSec);
-                                res.ClaudeError = "Hız sınırı (bekleniyor)";
+                                ApplyClaude429Backoff(hr, false);
+                                res.ClaudeError = FormatClaudeBackoffError();
                                 return;
                             }
                             if (attempt == 0 && hr != null && (hr.StatusCode == HttpStatusCode.Unauthorized || hr.StatusCode == HttpStatusCode.Forbidden))
                             {
                                 string fresh = RefreshClaudeToken(path, root, oauth);
                                 if (!string.IsNullOrEmpty(fresh)) { token = fresh; continue; }
+                                if (DateTime.UtcNow < _claudeBackoffUntil)
+                                {
+                                    res.ClaudeError = FormatClaudeBackoffError();
+                                    return;
+                                }
                             }
                         }
                         throw;
@@ -1047,6 +1107,9 @@ namespace AIQuotaTray
                 }
                 if (string.IsNullOrEmpty(raw)) { res.ClaudeError = "Yanıt alınamadı"; return; }
                 var data = Dict(Json.DeserializeObject(raw));
+                _claude429Streak = 0;
+                _claudeBackoffFromRefresh = false;
+                _lastClaudePollUtc = DateTime.UtcNow;
 
                 var fh = Dict(GetVal(data, "five_hour"));
                 var fhUtil = GetDouble(fh, "utilization");
@@ -3262,7 +3325,7 @@ namespace AIQuotaTray
 
     static class AppUpdater
     {
-        public const string CurrentVersion = "1.0.14";
+        public const string CurrentVersion = "1.0.15";
         const string Repo = "EczaciBey/ai-quota-tray";
         static string _notifiedVersion = "";
 
