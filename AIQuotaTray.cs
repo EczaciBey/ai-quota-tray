@@ -3172,7 +3172,7 @@ namespace AIQuotaTray
                 "claude CLI yoksa otomatik kurar ve tarayıcıdan giriş açar.",
                 out _chkClaude, out _lblClaude, out _btnClaude,
                 c => { ProviderPrefs.EnableClaude = c; ProviderPrefs.Save(); if (_onDone != null) _onDone(); },
-                (s, e) => LaunchNpmCliAndLogin("claude", "@anthropic-ai/claude-code", "claude"));
+                (s, e) => LaunchNpmCliAndLogin("claude", "@anthropic-ai/claude-code", "claude auth login"));
 
             AddProviderCard(162, "Gemini / Antigravity", ProviderPrefs.EnableGemini,
                 "agy CLI yoksa otomatik kurar ve Google ile giriş açar.",
@@ -3427,22 +3427,36 @@ namespace AIQuotaTray
             return false;
         }
 
+        static bool HasValidClaudeCredFile()
+        {
+            try
+            {
+                string claudeCred = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".claude", ".credentials.json");
+                if (!File.Exists(claudeCred)) return false;
+                string raw = File.ReadAllText(claudeCred, Encoding.UTF8);
+                if (raw.IndexOf("\"loginEnded\":true", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    raw.IndexOf("\"loginEnded\": true", StringComparison.OrdinalIgnoreCase) >= 0)
+                    return false;
+                return raw.IndexOf("\"accessToken\":\"sk-", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                       raw.IndexOf("\"accessToken\": \"sk-", StringComparison.OrdinalIgnoreCase) >= 0;
+            }
+            catch { return false; }
+        }
+
         public static bool HasAnyCredentials()
         {
-            string claudeCred = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".claude", ".credentials.json");
             string codexHome = Environment.GetEnvironmentVariable("CODEX_HOME");
             string codexCred = !string.IsNullOrWhiteSpace(codexHome)
                 ? Path.Combine(codexHome, "auth.json")
                 : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".codex", "auth.json");
             bool hasAg = QuotaFetcher.HasGeminiCredentials();
-            return File.Exists(claudeCred) || File.Exists(codexCred) || hasAg;
+            return HasValidClaudeCredFile() || File.Exists(codexCred) || hasAg;
         }
 
         public void RefreshStatus()
         {
-            string claudeCred = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".claude", ".credentials.json");
             bool hasClaudeCli = HasCommand("claude");
-            bool hasClaudeAuth = File.Exists(claudeCred);
+            bool hasClaudeAuth = HasValidClaudeCredFile();
             _lblClaude.Text = hasClaudeAuth ? "● Oturum Aktif" : (hasClaudeCli ? "● Oturum Açılmamış (CLI kurulu)" : "● CLI Kurulu Değil");
             _lblClaude.ForeColor = hasClaudeAuth ? Color.FromArgb(34, 197, 94) : Color.FromArgb(245, 158, 11);
             _btnClaude.Text = hasClaudeCli ? (hasClaudeAuth ? "Tekrar Giriş" : "Giriş Yap") : "CLI Kur + Giriş";
@@ -3540,7 +3554,7 @@ namespace AIQuotaTray
 
     static class AppUpdater
     {
-        public const string CurrentVersion = "1.0.18";
+        public const string CurrentVersion = "1.0.19";
         const string Repo = "EczaciBey/ai-quota-tray";
         static string _notifiedVersion = "";
 

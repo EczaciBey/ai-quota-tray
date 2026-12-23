@@ -16,10 +16,11 @@ namespace AIQuotaSetup
 {
     static class AppInfo
     {
-        public const string Version = "1.0.18";
+        public const string Version = "1.0.19";
         public const string Repo = "EczaciBey/ai-quota-tray";
         public const string DefaultNotes =
-            "• Claude Desktop yerel geçmiş (plan-usage-history.json) tazelik eşiği 15 dk yapıldı: eski veri artık yanlışlıkla 'Aktif' olarak gösterilmez, CLI oturumu dolduysa net uyarı verir.";
+            "• Ayarlar → Claude 'Giriş Yap / Tekrar Giriş' butonu artık doğrudan 'claude auth login' çalıştırır.\n" +
+            "• Oturum durumu kontrolü artık boş/bitmiş (loginEnded) Claude kimlik dosyasını 'Oturum Aktif' diye yanlış göstermiyor.";
 
         public static string InstallDir
         {
