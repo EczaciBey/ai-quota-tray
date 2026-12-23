@@ -16,11 +16,11 @@ namespace AIQuotaSetup
 {
     static class AppInfo
     {
-        public const string Version = "1.0.19";
+        public const string Version = "1.0.20";
         public const string Repo = "EczaciBey/ai-quota-tray";
         public const string DefaultNotes =
-            "• Ayarlar → Claude 'Giriş Yap / Tekrar Giriş' butonu artık doğrudan 'claude auth login' çalıştırır.\n" +
-            "• Oturum durumu kontrolü artık boş/bitmiş (loginEnded) Claude kimlik dosyasını 'Oturum Aktif' diye yanlış göstermiyor.";
+            "• Telefondan takip için dahili Mobil Web (PWA) ekranı eklendi (port 19876 — Tailscale ayarlarına dokunmaz, Eczanem Cepte ile çakışmaz).\n" +
+            "• Ayarlar penceresinden Mobil Web açılıp kapatılabilir ve Tailscale/yerel ağ adresi tek tıkla kopyalanabilir.";
 
         public static string InstallDir
         {

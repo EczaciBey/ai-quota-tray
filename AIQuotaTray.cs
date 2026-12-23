@@ -6,6 +6,8 @@ using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.IO;
 using System.Net;
+using System.Net.NetworkInformation;
+using System.Net.Sockets;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.RegularExpressions;
@@ -220,6 +222,8 @@ namespace AIQuotaTray
         public static int PillOpacity    = LoadInt("PillOpacity", 100, 60, 100);
         public static int PillScreenIndex = LoadInt("PillScreenIndex", 0, 0, 10);
         public static int PillFontSize   = LoadInt("PillFontSize", 10, 7, 24);
+        public static bool MobileWebEnabled = Load("MobileWebEnabled", true);
+        public static int MobileWebPort  = LoadInt("MobileWebPort", 19876, 1024, 65535);
 
         public static Screen GetTargetScreen()
         {
@@ -309,6 +313,8 @@ namespace AIQuotaTray
                         k.SetValue("PillOpacity",    PillOpacity, RegistryValueKind.DWord);
                         k.SetValue("PillScreenIndex", PillScreenIndex, RegistryValueKind.DWord);
                         k.SetValue("PillFontSize",   PillFontSize, RegistryValueKind.DWord);
+                        k.SetValue("MobileWebEnabled", MobileWebEnabled ? 1 : 0, RegistryValueKind.DWord);
+                        k.SetValue("MobileWebPort",  MobileWebPort, RegistryValueKind.DWord);
                     }
                 }
             }
@@ -3122,7 +3128,7 @@ namespace AIQuotaTray
         Label _lblClaude, _lblGemini, _lblCodex;
         Button _btnClaude, _btnGemini, _btnCodex;
         CheckBox _chkClaude, _chkGemini, _chkCodex;
-        CheckBox _chkShowPill, _chkStartup, _chkLowAlerts;
+        CheckBox _chkShowPill, _chkStartup, _chkLowAlerts, _chkMobileWeb;
         ComboBox _cmbInterval, _cmbPillMode, _cmbOpacity, _cmbScreen;
         bool _prevClaudeAuth, _prevAgAuth, _prevCodexAuth;
         bool _statusInitialized;
@@ -3142,7 +3148,7 @@ namespace AIQuotaTray
             Text = "AI Quota — Ayarlar & AI Kurulumu";
             AutoScaleMode = AutoScaleMode.None;
             Font = new Font("Segoe UI", 9f);
-            ClientSize = new Size(456, 556);
+            ClientSize = new Size(456, 584);
             FormBorderStyle = FormBorderStyle.FixedDialog;
             MaximizeBox = false;
             StartPosition = FormStartPosition.CenterScreen;
@@ -3190,7 +3196,7 @@ namespace AIQuotaTray
             var genPanel = new Panel
             {
                 Location = new Point(18, 346),
-                Size = new Size(420, 152),
+                Size = new Size(420, 180),
                 BackColor = Color.FromArgb(27, 31, 43)
             };
             _chkShowPill = new CheckBox
@@ -3298,13 +3304,58 @@ namespace AIQuotaTray
             };
             _cmbScreen.SelectedIndexChanged += (s, e) => { ProviderPrefs.PillScreenIndex = _cmbScreen.SelectedIndex; ProviderPrefs.Save(); if (_onLayout != null) _onLayout(); };
 
-            genPanel.Controls.AddRange(new Control[] { _chkShowPill, _chkLowAlerts, _chkStartup, lblInt, _cmbInterval, lblMode, _cmbPillMode, lblOp, _cmbOpacity, lblScr, _cmbScreen, lblSnap, btnSnapL, btnSnapC, btnSnapR, lblFont, numFont });
+            _chkMobileWeb = new CheckBox
+            {
+                Text = "Mobil Web",
+                Checked = ProviderPrefs.MobileWebEnabled,
+                ForeColor = Color.FromArgb(226, 232, 240),
+                Location = new Point(12, 150),
+                AutoSize = true,
+                Cursor = Cursors.Hand
+            };
+            string mobUrl = MobileWebServer.GetDisplayUrl(ProviderPrefs.MobileWebPort);
+            var lblMobUrl = new Label
+            {
+                Text = mobUrl,
+                ForeColor = Color.FromArgb(56, 189, 248),
+                Location = new Point(108, 152),
+                Size = new Size(220, 18),
+                Cursor = Cursors.Hand
+            };
+            var btnCopyUrl = new Button
+            {
+                Text = "Kopyala",
+                Location = new Point(334, 148),
+                Size = new Size(70, 23),
+                FlatStyle = FlatStyle.Flat,
+                BackColor = Color.FromArgb(46, 54, 72),
+                ForeColor = Color.White,
+                Cursor = Cursors.Hand
+            };
+            btnCopyUrl.FlatAppearance.BorderSize = 0;
+            Action copyUrl = () =>
+            {
+                try
+                {
+                    Clipboard.SetText(mobUrl);
+                    btnCopyUrl.Text = "Tamam!";
+                    var t = new System.Windows.Forms.Timer { Interval = 1500 };
+                    t.Tick += (ts, te) => { t.Stop(); t.Dispose(); if (!btnCopyUrl.IsDisposed) btnCopyUrl.Text = "Kopyala"; };
+                    t.Start();
+                }
+                catch { }
+            };
+            lblMobUrl.Click += (s, e) => copyUrl();
+            btnCopyUrl.Click += (s, e) => copyUrl();
+            _chkMobileWeb.CheckedChanged += (s, e) => { ProviderPrefs.MobileWebEnabled = _chkMobileWeb.Checked; ProviderPrefs.Save(); if (_onLayout != null) _onLayout(); };
+
+            genPanel.Controls.AddRange(new Control[] { _chkShowPill, _chkLowAlerts, _chkStartup, lblInt, _cmbInterval, lblMode, _cmbPillMode, lblOp, _cmbOpacity, lblScr, _cmbScreen, lblSnap, btnSnapL, btnSnapC, btnSnapR, lblFont, numFont, _chkMobileWeb, lblMobUrl, btnCopyUrl });
             Controls.Add(genPanel);
 
             var btnRefresh = new Button
             {
                 Text = "Kaydet & Yenile",
-                Location = new Point(18, 508),
+                Location = new Point(18, 536),
                 Size = new Size(150, 32),
                 FlatStyle = FlatStyle.Flat,
                 BackColor = Color.FromArgb(37, 99, 235),
@@ -3317,7 +3368,7 @@ namespace AIQuotaTray
             var btnUpdate = new Button
             {
                 Text = "Güncelleme (v" + AppUpdater.CurrentVersion + ")",
-                Location = new Point(176, 508),
+                Location = new Point(176, 536),
                 Size = new Size(162, 32),
                 FlatStyle = FlatStyle.Flat,
                 BackColor = Color.FromArgb(46, 54, 72),
@@ -3330,7 +3381,7 @@ namespace AIQuotaTray
             var btnClose = new Button
             {
                 Text = "Kapat",
-                Location = new Point(346, 508),
+                Location = new Point(346, 536),
                 Size = new Size(92, 32),
                 FlatStyle = FlatStyle.Flat,
                 BackColor = Color.FromArgb(40, 46, 61),
@@ -3554,7 +3605,7 @@ namespace AIQuotaTray
 
     static class AppUpdater
     {
-        public const string CurrentVersion = "1.0.19";
+        public const string CurrentVersion = "1.0.20";
         const string Repo = "EczaciBey/ai-quota-tray";
         static string _notifiedVersion = "";
 
@@ -3702,6 +3753,310 @@ namespace AIQuotaTray
         }
     }
 
+    class MobileWebServer : IDisposable
+    {
+        readonly object _sync = new object();
+        readonly JavaScriptSerializer _ser = new JavaScriptSerializer();
+        readonly Action _onRefresh;
+        QuotaResult _latest = new QuotaResult();
+        TcpListener _listener;
+        Thread _thread;
+        volatile bool _running;
+        int _port;
+
+        public MobileWebServer(Action onRefresh)
+        {
+            _onRefresh = onRefresh;
+        }
+
+        public static string GetDisplayUrl(int port)
+        {
+            string tsIp = null;
+            string lanIp = null;
+            try
+            {
+                foreach (var ni in NetworkInterface.GetAllNetworkInterfaces())
+                {
+                    if (ni.OperationalStatus != OperationalStatus.Up) continue;
+                    foreach (var ua in ni.GetIPProperties().UnicastAddresses)
+                    {
+                        if (ua.Address.AddressFamily != AddressFamily.InterNetwork) continue;
+                        byte[] b = ua.Address.GetAddressBytes();
+                        // Tailscale CGNAT range: 100.64.0.0/10
+                        if (b[0] == 100 && b[1] >= 64 && b[1] <= 127)
+                        {
+                            tsIp = ua.Address.ToString();
+                            break;
+                        }
+                        if (lanIp == null && (b[0] == 192 && b[1] == 168 || b[0] == 10))
+                            lanIp = ua.Address.ToString();
+                    }
+                    if (tsIp != null) break;
+                }
+            }
+            catch { }
+            return "http://" + (tsIp ?? lanIp ?? "127.0.0.1") + ":" + port;
+        }
+
+        public void UpdateData(QuotaResult res)
+        {
+            if (res == null) return;
+            lock (_sync) { _latest = res; }
+        }
+
+        public void ApplyConfig(bool enabled, int port)
+        {
+            if (!enabled) { Stop(); return; }
+            if (_running && _port == port) return;
+            Stop();
+            Start(port);
+        }
+
+        void Start(int port)
+        {
+            try
+            {
+                _port = port;
+                _listener = new TcpListener(IPAddress.Any, port);
+                _listener.Start();
+                _running = true;
+                _thread = new Thread(AcceptLoop) { IsBackground = true, Name = "AIQuotaMobileWeb" };
+                _thread.Start();
+            }
+            catch
+            {
+                Stop();
+            }
+        }
+
+        public void Stop()
+        {
+            _running = false;
+            try { if (_listener != null) _listener.Stop(); } catch { }
+            _listener = null;
+        }
+
+        void AcceptLoop()
+        {
+            while (_running)
+            {
+                try
+                {
+                    var client = _listener.AcceptTcpClient();
+                    Task.Run(() => HandleClient(client));
+                }
+                catch
+                {
+                    if (!_running) break;
+                }
+            }
+        }
+
+        void HandleClient(TcpClient client)
+        {
+            using (client)
+            {
+                try
+                {
+                    client.ReceiveTimeout = 5000;
+                    client.SendTimeout = 5000;
+                    using (var ns = client.GetStream())
+                    {
+                        byte[] buf = new byte[2048];
+                        int n = ns.Read(buf, 0, buf.Length);
+                        if (n <= 0) return;
+                        string req = Encoding.ASCII.GetString(buf, 0, n);
+                        string firstLine = req.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries)[0];
+                        string[] parts = firstLine.Split(' ');
+                        string method = parts.Length > 0 ? parts[0].ToUpperInvariant() : "GET";
+                        string path = parts.Length > 1 ? parts[1] : "/";
+                        int qIdx = path.IndexOf('?');
+                        if (qIdx >= 0) path = path.Substring(0, qIdx);
+
+                        if (path == "/api/quota")
+                        {
+                            WriteResponse(ns, "200 OK", "application/json; charset=utf-8", BuildQuotaJson());
+                        }
+                        else if (path == "/api/refresh" && (method == "POST" || method == "GET"))
+                        {
+                            if (_onRefresh != null) _onRefresh();
+                            WriteResponse(ns, "200 OK", "application/json; charset=utf-8", "{\"ok\":true}");
+                        }
+                        else if (path == "/manifest.json")
+                        {
+                            string mf = "{\"name\":\"AI Quota\",\"short_name\":\"AI Quota\",\"start_url\":\"/\",\"display\":\"standalone\",\"background_color\":\"#14171f\",\"theme_color\":\"#14171f\"}";
+                            WriteResponse(ns, "200 OK", "application/manifest+json; charset=utf-8", mf);
+                        }
+                        else if (path == "/" || path == "/index.html")
+                        {
+                            WriteResponse(ns, "200 OK", "text/html; charset=utf-8", MobileHtml);
+                        }
+                        else
+                        {
+                            WriteResponse(ns, "404 Not Found", "text/plain; charset=utf-8", "Not Found");
+                        }
+                    }
+                }
+                catch { }
+            }
+        }
+
+        static void WriteResponse(NetworkStream ns, string status, string contentType, string body)
+        {
+            byte[] bodyBytes = Encoding.UTF8.GetBytes(body ?? "");
+            string hdr = "HTTP/1.1 " + status + "\r\n"
+                + "Content-Type: " + contentType + "\r\n"
+                + "Content-Length: " + bodyBytes.Length + "\r\n"
+                + "Cache-Control: no-store\r\n"
+                + "Connection: close\r\n\r\n";
+            byte[] hdrBytes = Encoding.ASCII.GetBytes(hdr);
+            ns.Write(hdrBytes, 0, hdrBytes.Length);
+            ns.Write(bodyBytes, 0, bodyBytes.Length);
+            ns.Flush();
+        }
+
+        string BuildQuotaJson()
+        {
+            QuotaResult r;
+            lock (_sync) { r = _latest ?? new QuotaResult(); }
+            var d = new Dictionary<string, object>
+            {
+                { "version", AppUpdater.CurrentVersion },
+                { "updatedAt", r.UpdatedAt.ToString("HH:mm:ss") },
+                { "enableClaude", ProviderPrefs.EnableClaude },
+                { "enableGemini", ProviderPrefs.EnableGemini },
+                { "enableCodex", ProviderPrefs.EnableCodex },
+                { "claude", new Dictionary<string, object> {
+                    { "ok", r.ClaudeOk }, { "plan", r.ClaudePlan }, { "error", r.ClaudeError },
+                    { "sLeft", r.ClaudeSessionLeft }, { "sReset", r.ClaudeSessionReset },
+                    { "wLeft", r.ClaudeWeeklyLeft }, { "wReset", r.ClaudeWeeklyReset }, { "wResetAt", r.ClaudeWeeklyResetAt },
+                    { "resets", r.ClaudeResetCredits }, { "resetExp", r.ClaudeResetExpiry }
+                }},
+                { "gemini", new Dictionary<string, object> {
+                    { "ok", r.GeminiOk }, { "plan", r.GeminiPlan }, { "error", r.GeminiError },
+                    { "sLeft", r.GeminiSessionLeft }, { "sReset", r.GeminiSessionReset },
+                    { "wLeft", r.GeminiWeeklyLeft }, { "wReset", r.GeminiWeeklyReset }, { "wResetAt", r.GeminiWeeklyResetAt },
+                    { "agSLeft", r.AgSessionLeft }, { "agSReset", r.AgSessionReset },
+                    { "agWLeft", r.AgWeeklyLeft }, { "agWReset", r.AgWeeklyReset }
+                }},
+                { "codex", new Dictionary<string, object> {
+                    { "ok", r.CodexOk }, { "plan", r.CodexPlan }, { "error", r.CodexError },
+                    { "sLabel", r.CodexPrimaryLabel }, { "sLeft", r.CodexPrimaryLeft }, { "sReset", r.CodexPrimaryReset },
+                    { "wLabel", r.CodexSecondaryLabel }, { "wLeft", r.CodexSecondaryLeft }, { "wReset", r.CodexSecondaryReset }, { "wResetAt", r.CodexSecondaryResetAt },
+                    { "resets", r.CodexResetCredits }, { "resetExp", r.CodexResetExpiry }
+                }}
+            };
+            return _ser.Serialize(d);
+        }
+
+        public void Dispose() { Stop(); }
+
+        const string MobileHtml = @"<!doctype html>
+<html lang='tr'>
+<head>
+<meta charset='utf-8'>
+<meta name='viewport' content='width=device-width,initial-scale=1,viewport-fit=cover'>
+<meta name='theme-color' content='#14171f'>
+<meta name='apple-mobile-web-app-capable' content='yes'>
+<meta name='apple-mobile-web-app-status-bar-style' content='black-translucent'>
+<link rel='manifest' href='/manifest.json'>
+<title>AI Quota</title>
+<style>
+*{box-sizing:border-box;margin:0;padding:0}
+body{background:#14171f;color:#f1f5f9;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;padding:16px;max-width:460px;margin:0 auto;-webkit-font-smoothing:antialiased}
+.hdr{display:flex;align-items:center;justify-content:space-between;margin-bottom:14px}
+.brand{display:flex;align-items:center;gap:8px;font-size:18px;font-weight:700}
+.dot{width:10px;height:10px;border-radius:50%;background:#38bdf8}
+.btn{background:#1e2330;color:#cbd5e1;border:1px solid #2e3444;border-radius:8px;padding:7px 12px;font-size:13px;font-weight:600;cursor:pointer}
+.btn:active{opacity:.7}
+.card{background:#1b1f2b;border:1px solid #282e3d;border-radius:14px;padding:14px;margin-bottom:12px}
+.ctop{display:flex;align-items:center;justify-content:space-between;margin-bottom:10px}
+.cname{display:flex;align-items:center;gap:8px;font-weight:700;font-size:15px}
+.cdot{width:9px;height:9px;border-radius:50%}
+.stat{font-size:12px;font-weight:600;padding:2px 8px;border-radius:999px;background:#242a3a}
+.ok{color:#22c55e}.warn{color:#f59e0b}
+.row{margin-bottom:10px}
+.rhead{display:flex;justify-content:space-between;align-items:center;font-size:13px;margin-bottom:5px}
+.rlbl{color:#cbd5e1;display:flex;align-items:center;gap:6px}
+.rval{font-weight:700;color:#f8fafc}
+.track{height:7px;background:#2a3040;border-radius:4px;overflow:hidden}
+.fill{height:100%;border-radius:4px;transition:width .3s}
+.pace{font-size:11px;font-weight:600}
+.p-up{color:#22c55e}.p-dn{color:#f59e0b}.p-cr{color:#ef4444}.p-eq{color:#94a3b8}
+.extra{border-top:1px solid #2e3444;padding-top:8px;margin-top:8px;display:flex;justify-content:space-between;font-size:12px;color:#94a3b8}
+.badge{color:#10b981;font-weight:700}
+.foot{display:flex;justify-content:space-between;font-size:12px;color:#64748b;margin-top:8px;padding:0 2px}
+</style>
+</head>
+<body>
+<div class='hdr'>
+  <div class='brand'><span class='dot'></span>AI Quota</div>
+  <button class='btn' id='btnRef' onclick='doRefresh()'>↻ Yenile</button>
+</div>
+<div id='cards'>Yükleniyor...</div>
+<div class='foot'><span id='upd'>—</span><span id='ver'></span></div>
+<script>
+function barCol(p,def){return p<20?'#ef4444':(p<50?'#f59e0b':def)}
+function paceHtml(left,resetAt){
+  if(left==null||!resetAt)return '';
+  var t=Date.parse(resetAt);if(isNaN(t))return '';
+  var hrs=(t-Date.now())/3600000;if(hrs<=0||hrs>170)return '';
+  var exp=(hrs/168)*100,d=Math.round(left-exp);
+  if(d>=6)return '<span class=""pace p-up"">▲ +'+d+'% rahat</span>';
+  if(d<=-20||left<20)return '<span class=""pace p-cr"">▼ '+d+'% hızlı</span>';
+  if(d<=-6)return '<span class=""pace p-dn"">▼ '+d+'% hızlı</span>';
+  return '<span class=""pace p-eq"">— dengeli</span>';
+}
+function rowHtml(lbl,pct,rst,col,pace){
+  var v=pct!=null?('%'+pct+' · '+(rst||'—')):'—';
+  var w=pct!=null?Math.max(3,Math.min(100,pct)):0;
+  var fc=pct!=null?barCol(pct,col):col;
+  return '<div class=""row""><div class=""rhead""><span class=""rlbl"">'+lbl+(pace||'')+'</span><span class=""rval"">'+v+'</span></div><div class=""track""><div class=""fill"" style=""width:'+w+'%;background:'+fc+'""></div></div></div>';
+}
+function cardHtml(title,dot,ok,err,body,extra){
+  var st=ok?'<span class=""stat ok"">Aktif</span>':'<span class=""stat warn"">'+(err||'Hata')+'</span>';
+  return '<div class=""card""><div class=""ctop""><div class=""cname""><span class=""cdot"" style=""background:'+dot+'""></span>'+title+'</div>'+st+'</div>'+body+(extra||'')+'</div>';
+}
+function render(d){
+  var h='';
+  if(d.enableClaude&&d.claude){
+    var c=d.claude;
+    var b=rowHtml('Oturum (5s)',c.sLeft,c.sReset,'#d97757')+rowHtml('Haftalık (7g)',c.wLeft,c.wReset,'#d97757',paceHtml(c.wLeft,c.wResetAt));
+    var ex='<div class=""extra""><span>Banked Reset</span><span class=""'+(c.resets>0?'badge':'')+'"">'+(c.resets>0?(c.resets+' adet'+(c.resetExp&&c.resetExp!='—'?' · '+c.resetExp:'')):(c.resets!=null?'0 adet':'—'))+'</span></div>';
+    h+=cardHtml(c.plan||'Claude','#d97757',c.ok,c.error,b,ex);
+  }
+  if(d.enableGemini&&d.gemini){
+    var g=d.gemini;
+    var b=rowHtml('Oturum (5s)',g.sLeft,g.sReset,'#3b82f6')+rowHtml('Haftalık (7g)',g.wLeft,g.wReset,'#3b82f6',paceHtml(g.wLeft,g.wResetAt));
+    var ex='';
+    if(g.agSLeft!=null||g.agWLeft!=null)
+      ex='<div class=""extra""><span>AG Claude (5s / 7g)</span><span>'+(g.agSLeft!=null?'%'+g.agSLeft:'—')+' / '+(g.agWLeft!=null?'%'+g.agWLeft:'—')+'</span></div>';
+    h+=cardHtml(g.plan||'Gemini','#3b82f6',g.ok,g.error,b,ex);
+  }
+  if(d.enableCodex&&d.codex){
+    var x=d.codex;
+    var b=rowHtml(x.sLabel||'Oturum (5s)',x.sLeft,x.sReset,'#10a37f')+rowHtml(x.wLabel||'Haftalık (7g)',x.wLeft,x.wReset,'#10a37f',paceHtml(x.wLeft,x.wResetAt));
+    var ex='<div class=""extra""><span>Banked Reset</span><span class=""'+(x.resets>0?'badge':'')+'"">'+(x.resets>0?(x.resets+' adet'+(x.resetExp&&x.resetExp!='—'?' · '+x.resetExp:'')):(x.resets!=null?'0 adet':'—'))+'</span></div>';
+    h+=cardHtml(x.plan||'Codex','#10a37f',x.ok,x.error,b,ex);
+  }
+  document.getElementById('cards').innerHTML=h||'<div class=""card"">Sağlayıcı seçilmedi.</div>';
+  document.getElementById('upd').textContent='Son güncelleme: '+(d.updatedAt||'—');
+  document.getElementById('ver').textContent='v'+(d.version||'');
+}
+async function load(){
+  try{var r=await fetch('/api/quota');render(await r.json());}catch(e){}
+}
+async function doRefresh(){
+  var btn=document.getElementById('btnRef');btn.textContent='...';
+  try{await fetch('/api/refresh',{method:'POST'});}catch(e){}
+  setTimeout(async()=>{await load();btn.textContent='↻ Yenile';},2500);
+}
+load();setInterval(load,30000);
+</script>
+</body>
+</html>";
+    }
+
     class TrayApp : ApplicationContext
     {
         NotifyIcon _tray;
@@ -3711,6 +4066,7 @@ namespace AIQuotaTray
         HistoryForm _history;
         ToastPopupForm _toast;
         TaskbarPillForm _pill;
+        MobileWebServer _web;
         System.Windows.Forms.Timer _timer;
         System.Windows.Forms.Timer _bootTimer;
         System.Windows.Forms.Timer _updTimer;
@@ -3741,6 +4097,14 @@ namespace AIQuotaTray
             _pill = new TaskbarPillForm(anchorX => TogglePopup(anchorX), menu);
             _pill.UpdateLayout(TaskbarPillForm.LoadSavedX());
             _pill.SetUserVisible(ProviderPrefs.ShowPill);
+
+            _web = new MobileWebServer(() =>
+            {
+                if (_exiting || _popup == null || _popup.IsDisposed || !_popup.IsHandleCreated) return;
+                try { _popup.BeginInvoke((Action)(() => { QuotaFetcher.ClearBackoff(); RefreshAsync(); })); }
+                catch { }
+            });
+            _web.ApplyConfig(ProviderPrefs.MobileWebEnabled, ProviderPrefs.MobileWebPort);
 
             _tray = new NotifyIcon
             {
@@ -3793,6 +4157,7 @@ namespace AIQuotaTray
             _pill.UpdateLayout();
             _pill.SetUserVisible(ProviderPrefs.ShowPill);
             _timer.Interval = ProviderPrefs.RefreshMinutes * 60000;
+            if (_web != null) _web.ApplyConfig(ProviderPrefs.MobileWebEnabled, ProviderPrefs.MobileWebPort);
         }
 
         void ApplyProviderChange()
@@ -3947,6 +4312,7 @@ namespace AIQuotaTray
                         _lastOk = (!uC || res.ClaudeOk) && (!uG || res.GeminiOk) && (!uX || res.CodexOk);
                         _popup.SetData(res, false);
                         _pill.SetData(res);
+                        if (_web != null) _web.UpdateData(res);
 
                         var parts = new List<string>();
                         if (uC) parts.Add(res.ClaudeSessionLeft.HasValue ? ("C:" + res.ClaudeSessionLeft + "%" + (res.ClaudeWeeklyLeft.HasValue ? "/" + res.ClaudeWeeklyLeft + "%" : "")) : "C:—");
@@ -4009,6 +4375,7 @@ namespace AIQuotaTray
             if (_iconHandle != IntPtr.Zero) { WinCred.DestroyIcon(_iconHandle); _iconHandle = IntPtr.Zero; }
             if (_setup != null && !_setup.IsDisposed) _setup.Close();
             if (_pill != null && !_pill.IsDisposed) _pill.Close();
+            if (_web != null) _web.Dispose();
             if (_toast != null && !_toast.IsDisposed) _toast.Close();
             if (_history != null && !_history.IsDisposed) _history.Close();
             if (_popup != null && !_popup.IsDisposed) _popup.Close();
