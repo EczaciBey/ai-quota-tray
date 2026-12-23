@@ -16,12 +16,11 @@ namespace AIQuotaSetup
 {
     static class AppInfo
     {
-        public const string Version = "1.0.15";
+        public const string Version = "1.0.16";
         public const string Repo = "EczaciBey/ai-quota-tray";
         public const string DefaultNotes =
-            "• Claude hız sınırı (429) kısır döngüsü çözüldü: Retry-After başlığına tam uyum (60 dk'ya kadar), üstel bekleme (5→10→20→30 dk), 429'da yedek yenileme ucunu tekrar vurmayı bırakma.\n" +
-            "• Claude otomatik sorgu sıklığı en az 5 dk ile sınırlandırıldı (manuel Yenile anında sorgular) ve Claude CLI/Desktop token yenilediğinde bekleme otomatik temizlenir.\n" +
-            "• Detay panelinde kalan bekleme süresi 'Hız sınırı (X dk)' olarak gösterilir.";
+            "• Claude /v1/oauth/token yenilemesine User-Agent (claude-cli/2.1.354) eklendi: süresi dolan refresh token artık sahte 'Hız sınırı' yerine gerçek 'Oturum süresi doldu (tekrar giriş)' olarak bildirilir.\n" +
+            "• /api/oauth/usage 429 verdiğinde bile /v1/messages yanıt başlıklarından (anthropic-ratelimit-unified-5h/7d-utilization) canlı 5s/7g kota okuma yedeği eklendi.";
 
         public static string InstallDir
         {
