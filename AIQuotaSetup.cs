@@ -16,10 +16,11 @@ namespace AIQuotaSetup
 {
     static class AppInfo
     {
-        public const string Version = "1.0.23";
+        public const string Version = "1.0.24";
         public const string Repo = "EczaciBey/ai-quota-tray";
         public const string DefaultNotes =
-            "• Tailscale Serve HTTPS (502 Bad Gateway) düzeltildi: Mobil Web sunucusu artık Tailscale IPv4 yanında 127.0.0.1 loopback üzerinde de dinler (0.0.0.0 asla kullanılmaz).";
+            "• Aynı Wi-Fi / yerel ağda Tailscale gerekmeden erişim eklendi (Ayarlar'da 'Wi-Fi' kutusuyla açılıp kapatılabilir; yalnızca özel yerel IP'ye bağlanır, 0.0.0.0 asla kullanılmaz).\n" +
+            "• Tailscale HTTPS (8444) ve yerel Wi-Fi (19876) birlikte çalışır; tüm Host/Origin/60sn soğuma/boyut/bağlantı korumaları aktiftir.";
 
         public static string InstallDir
         {

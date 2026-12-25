@@ -223,7 +223,8 @@ namespace AIQuotaTray
         public static int PillScreenIndex = LoadInt("PillScreenIndex", 0, 0, 10);
         public static int PillFontSize   = LoadInt("PillFontSize", 10, 7, 24);
         public static bool MobileWebEnabled = Load("MobileWebEnabled", true);
-        public static int MobileWebPort  = LoadInt("MobileWebPort", 19876, 1024, 65535);
+        public static bool MobileWebLan     = Load("MobileWebLan", true);
+        public static int MobileWebPort     = LoadInt("MobileWebPort", 19876, 1024, 65535);
 
         public static Screen GetTargetScreen()
         {
@@ -314,6 +315,7 @@ namespace AIQuotaTray
                         k.SetValue("PillScreenIndex", PillScreenIndex, RegistryValueKind.DWord);
                         k.SetValue("PillFontSize",   PillFontSize, RegistryValueKind.DWord);
                         k.SetValue("MobileWebEnabled", MobileWebEnabled ? 1 : 0, RegistryValueKind.DWord);
+                        k.SetValue("MobileWebLan",   MobileWebLan ? 1 : 0, RegistryValueKind.DWord);
                         k.SetValue("MobileWebPort",  MobileWebPort, RegistryValueKind.DWord);
                     }
                 }
@@ -3128,7 +3130,7 @@ namespace AIQuotaTray
         Label _lblClaude, _lblGemini, _lblCodex;
         Button _btnClaude, _btnGemini, _btnCodex;
         CheckBox _chkClaude, _chkGemini, _chkCodex;
-        CheckBox _chkShowPill, _chkStartup, _chkLowAlerts, _chkMobileWeb;
+        CheckBox _chkShowPill, _chkStartup, _chkLowAlerts, _chkMobileWeb, _chkMobileLan;
         ComboBox _cmbInterval, _cmbPillMode, _cmbOpacity, _cmbScreen;
         bool _prevClaudeAuth, _prevAgAuth, _prevCodexAuth;
         bool _statusInitialized;
@@ -3306,20 +3308,28 @@ namespace AIQuotaTray
 
             _chkMobileWeb = new CheckBox
             {
-                Text = "Mobil Web",
+                Text = "Web",
                 Checked = ProviderPrefs.MobileWebEnabled,
                 ForeColor = Color.FromArgb(226, 232, 240),
                 Location = new Point(12, 150),
                 AutoSize = true,
                 Cursor = Cursors.Hand
             };
-            string mobUrl = MobileWebServer.GetDisplayUrl(ProviderPrefs.MobileWebPort);
+            _chkMobileLan = new CheckBox
+            {
+                Text = "Wi-Fi",
+                Checked = ProviderPrefs.MobileWebLan,
+                ForeColor = Color.FromArgb(226, 232, 240),
+                Location = new Point(66, 150),
+                AutoSize = true,
+                Cursor = Cursors.Hand
+            };
             var lblMobUrl = new Label
             {
-                Text = mobUrl,
+                Text = MobileWebServer.GetDisplayUrl(ProviderPrefs.MobileWebPort, ProviderPrefs.MobileWebLan),
                 ForeColor = Color.FromArgb(56, 189, 248),
-                Location = new Point(108, 152),
-                Size = new Size(220, 18),
+                Location = new Point(126, 152),
+                Size = new Size(204, 18),
                 Cursor = Cursors.Hand
             };
             var btnCopyUrl = new Button
@@ -3337,7 +3347,7 @@ namespace AIQuotaTray
             {
                 try
                 {
-                    Clipboard.SetText(mobUrl);
+                    Clipboard.SetText(lblMobUrl.Text);
                     btnCopyUrl.Text = "Tamam!";
                     var t = new System.Windows.Forms.Timer { Interval = 1500 };
                     t.Tick += (ts, te) => { t.Stop(); t.Dispose(); if (!btnCopyUrl.IsDisposed) btnCopyUrl.Text = "Kopyala"; };
@@ -3347,9 +3357,21 @@ namespace AIQuotaTray
             };
             lblMobUrl.Click += (s, e) => copyUrl();
             btnCopyUrl.Click += (s, e) => copyUrl();
-            _chkMobileWeb.CheckedChanged += (s, e) => { ProviderPrefs.MobileWebEnabled = _chkMobileWeb.Checked; ProviderPrefs.Save(); if (_onLayout != null) _onLayout(); };
+            _chkMobileWeb.CheckedChanged += (s, e) =>
+            {
+                ProviderPrefs.MobileWebEnabled = _chkMobileWeb.Checked;
+                ProviderPrefs.Save();
+                if (_onLayout != null) _onLayout();
+            };
+            _chkMobileLan.CheckedChanged += (s, e) =>
+            {
+                ProviderPrefs.MobileWebLan = _chkMobileLan.Checked;
+                ProviderPrefs.Save();
+                lblMobUrl.Text = MobileWebServer.GetDisplayUrl(ProviderPrefs.MobileWebPort, ProviderPrefs.MobileWebLan);
+                if (_onLayout != null) _onLayout();
+            };
 
-            genPanel.Controls.AddRange(new Control[] { _chkShowPill, _chkLowAlerts, _chkStartup, lblInt, _cmbInterval, lblMode, _cmbPillMode, lblOp, _cmbOpacity, lblScr, _cmbScreen, lblSnap, btnSnapL, btnSnapC, btnSnapR, lblFont, numFont, _chkMobileWeb, lblMobUrl, btnCopyUrl });
+            genPanel.Controls.AddRange(new Control[] { _chkShowPill, _chkLowAlerts, _chkStartup, lblInt, _cmbInterval, lblMode, _cmbPillMode, lblOp, _cmbOpacity, lblScr, _cmbScreen, lblSnap, btnSnapL, btnSnapC, btnSnapR, lblFont, numFont, _chkMobileWeb, _chkMobileLan, lblMobUrl, btnCopyUrl });
             Controls.Add(genPanel);
 
             var btnRefresh = new Button
@@ -3605,7 +3627,7 @@ namespace AIQuotaTray
 
     static class AppUpdater
     {
-        public const string CurrentVersion = "1.0.23";
+        public const string CurrentVersion = "1.0.24";
         const string Repo = "EczaciBey/ai-quota-tray";
         static string _notifiedVersion = "";
 
@@ -3766,11 +3788,15 @@ namespace AIQuotaTray
         QuotaResult _latest = new QuotaResult();
         TcpListener _listener;
         TcpListener _loopbackListener;
+        TcpListener _lanListener;
         Thread _thread;
         Thread _loopbackThread;
+        Thread _lanThread;
         volatile bool _running;
+        bool _lanEnabled;
         int _port;
         string _boundIp = "";
+        string _lanIp = "";
         DateTime _lastRefreshUtc = DateTime.MinValue;
 
         public MobileWebServer(Action onRefresh)
@@ -3799,11 +3825,46 @@ namespace AIQuotaTray
             return null;
         }
 
-        public static string GetDisplayUrl(int port)
+        public static IPAddress FindLanIPv4()
         {
+            try
+            {
+                foreach (var ni in NetworkInterface.GetAllNetworkInterfaces())
+                {
+                    if (ni.OperationalStatus != OperationalStatus.Up) continue;
+                    if (ni.NetworkInterfaceType == NetworkInterfaceType.Loopback ||
+                        ni.NetworkInterfaceType == NetworkInterfaceType.Tunnel) continue;
+                    string desc = ((ni.Name ?? "") + " " + (ni.Description ?? "")).ToLowerInvariant();
+                    if (desc.Contains("tailscale") || desc.Contains("vethernet") || desc.Contains("virtual") ||
+                        desc.Contains("vmware") || desc.Contains("vbox") || desc.Contains("wsl") || desc.Contains("docker"))
+                        continue;
+                    foreach (var ua in ni.GetIPProperties().UnicastAddresses)
+                    {
+                        if (ua.Address.AddressFamily != AddressFamily.InterNetwork) continue;
+                        byte[] b = ua.Address.GetAddressBytes();
+                        bool isPrivate = (b[0] == 192 && b[1] == 168) ||
+                                         (b[0] == 10) ||
+                                         (b[0] == 172 && b[1] >= 16 && b[1] <= 31);
+                        if (isPrivate) return ua.Address;
+                    }
+                }
+            }
+            catch { }
+            return null;
+        }
+
+        public static string GetDisplayUrl(int port, bool preferLan)
+        {
+            if (preferLan)
+            {
+                var lan = FindLanIPv4();
+                if (lan != null) return "http://" + lan + ":" + port;
+            }
             var ts = FindTailscaleIPv4();
             if (ts != null) return "http://" + ts + ":" + port;
-            return "Tailscale bekleniyor (:" + port + ")";
+            var fallbackLan = FindLanIPv4();
+            if (fallbackLan != null) return "http://" + fallbackLan + ":" + port;
+            return "Ağ bekleniyor (:" + port + ")";
         }
 
         public void UpdateData(QuotaResult res)
@@ -3812,22 +3873,28 @@ namespace AIQuotaTray
             lock (_sync) { _latest = res; }
         }
 
-        public void ApplyConfig(bool enabled, int port)
+        public void ApplyConfig(bool enabled, bool lanEnabled, int port)
         {
             if (!enabled) { Stop(); return; }
-            if (_running && _port == port) return;
+            if (_running && _port == port && _lanEnabled == lanEnabled) return;
             Stop();
-            Start(port);
+            Start(port, lanEnabled);
         }
 
-        void Start(int port)
+        void Start(int port, bool lanEnabled)
         {
             _port = port;
+            _lanEnabled = lanEnabled;
             _running = true;
             _thread = new Thread(ServerLoop) { IsBackground = true, Name = "AIQuotaMobileWeb" };
             _thread.Start();
             _loopbackThread = new Thread(LoopbackLoop) { IsBackground = true, Name = "AIQuotaMobileLoopback" };
             _loopbackThread.Start();
+            if (_lanEnabled)
+            {
+                _lanThread = new Thread(LanLoop) { IsBackground = true, Name = "AIQuotaMobileLan" };
+                _lanThread.Start();
+            }
         }
 
         public void Stop()
@@ -3835,9 +3902,41 @@ namespace AIQuotaTray
             _running = false;
             try { if (_listener != null) _listener.Stop(); } catch { }
             try { if (_loopbackListener != null) _loopbackListener.Stop(); } catch { }
+            try { if (_lanListener != null) _lanListener.Stop(); } catch { }
             _listener = null;
             _loopbackListener = null;
+            _lanListener = null;
             _boundIp = "";
+            _lanIp = "";
+        }
+
+        void LanLoop()
+        {
+            // Bind ONLY to specific private LAN IPv4 (e.g. 192.168.x.y) when Wi-Fi access is enabled — NEVER 0.0.0.0.
+            while (_running && _lanEnabled)
+            {
+                IPAddress lanIp = FindLanIPv4();
+                if (lanIp == null)
+                {
+                    for (int i = 0; i < 50 && _running && _lanEnabled; i++) Thread.Sleep(100);
+                    continue;
+                }
+                try
+                {
+                    _lanIp = lanIp.ToString();
+                    _lanListener = new TcpListener(lanIp, _port);
+                    _lanListener.Start();
+                    while (_running && _lanEnabled)
+                        DispatchClient(_lanListener.AcceptTcpClient());
+                }
+                catch
+                {
+                    try { if (_lanListener != null) _lanListener.Stop(); } catch { }
+                    _lanListener = null;
+                    _lanIp = "";
+                    for (int i = 0; i < 50 && _running && _lanEnabled; i++) Thread.Sleep(100);
+                }
+            }
         }
 
         void DispatchClient(TcpClient client)
@@ -3973,16 +4072,17 @@ namespace AIQuotaTray
                             headers[k] = v;
                         }
 
-                        // Strict Host validation: Tailscale IPv4, 127.0.0.1 (for tailscale serve), or Tailscale MagicDNS (*.ts.net)
-                        string expectedHost = _boundIp + ":" + _port;
+                        // Strict Host validation: Tailscale IPv4, LAN IPv4 (if Wi-Fi enabled), 127.0.0.1, or Tailscale MagicDNS (*.ts.net)
+                        string expectedHost = !string.IsNullOrEmpty(_boundIp) ? (_boundIp + ":" + _port) : "";
+                        string lanHost = (_lanEnabled && !string.IsNullOrEmpty(_lanIp)) ? (_lanIp + ":" + _port) : "";
                         string loopbackHost = "127.0.0.1:" + _port;
                         string hostHdr;
                         bool hostOk = false;
                         bool isTsDns = false;
                         if (headers.TryGetValue("Host", out hostHdr) && !string.IsNullOrEmpty(hostHdr))
                         {
-                            if (hostHdr.Equals(expectedHost, StringComparison.OrdinalIgnoreCase) ||
-                                hostHdr.Equals(_boundIp, StringComparison.OrdinalIgnoreCase) ||
+                            if ((!string.IsNullOrEmpty(expectedHost) && (hostHdr.Equals(expectedHost, StringComparison.OrdinalIgnoreCase) || hostHdr.Equals(_boundIp, StringComparison.OrdinalIgnoreCase))) ||
+                                (!string.IsNullOrEmpty(lanHost) && (hostHdr.Equals(lanHost, StringComparison.OrdinalIgnoreCase) || hostHdr.Equals(_lanIp, StringComparison.OrdinalIgnoreCase))) ||
                                 hostHdr.Equals(loopbackHost, StringComparison.OrdinalIgnoreCase) ||
                                 hostHdr.Equals("127.0.0.1", StringComparison.OrdinalIgnoreCase))
                             {
@@ -4001,12 +4101,10 @@ namespace AIQuotaTray
                         }
 
                         // Strict Origin validation when Origin header is present (no CORS allowed)
-                        string expectedOrigin = isTsDns ? ("https://" + hostHdr) : ("http://" + expectedHost);
+                        string expectedOrigin = (isTsDns ? "https://" : "http://") + hostHdr;
                         string originHdr;
                         bool hasOrigin = headers.TryGetValue("Origin", out originHdr) && !string.IsNullOrEmpty(originHdr);
-                        if (hasOrigin &&
-                            !originHdr.Equals(expectedOrigin, StringComparison.OrdinalIgnoreCase) &&
-                            !originHdr.Equals("http://" + expectedHost, StringComparison.OrdinalIgnoreCase))
+                        if (hasOrigin && !originHdr.Equals(expectedOrigin, StringComparison.OrdinalIgnoreCase))
                         {
                             WriteResponse(ns, "403 Forbidden", "text/plain; charset=utf-8", "Forbidden");
                             return;
@@ -4280,7 +4378,7 @@ load();setInterval(load,30000);
                 try { _popup.BeginInvoke((Action)(() => { QuotaFetcher.ClearBackoff(); RefreshAsync(); })); }
                 catch { }
             });
-            _web.ApplyConfig(ProviderPrefs.MobileWebEnabled, ProviderPrefs.MobileWebPort);
+            _web.ApplyConfig(ProviderPrefs.MobileWebEnabled, ProviderPrefs.MobileWebLan, ProviderPrefs.MobileWebPort);
 
             _tray = new NotifyIcon
             {
@@ -4333,7 +4431,7 @@ load();setInterval(load,30000);
             _pill.UpdateLayout();
             _pill.SetUserVisible(ProviderPrefs.ShowPill);
             _timer.Interval = ProviderPrefs.RefreshMinutes * 60000;
-            if (_web != null) _web.ApplyConfig(ProviderPrefs.MobileWebEnabled, ProviderPrefs.MobileWebPort);
+            if (_web != null) _web.ApplyConfig(ProviderPrefs.MobileWebEnabled, ProviderPrefs.MobileWebLan, ProviderPrefs.MobileWebPort);
         }
 
         void ApplyProviderChange()
