@@ -16,11 +16,11 @@ namespace AIQuotaSetup
 {
     static class AppInfo
     {
-        public const string Version = "1.0.24";
+        public const string Version = "1.0.25";
         public const string Repo = "EczaciBey/ai-quota-tray";
         public const string DefaultNotes =
-            "• Aynı Wi-Fi / yerel ağda Tailscale gerekmeden erişim eklendi (Ayarlar'da 'Wi-Fi' kutusuyla açılıp kapatılabilir; yalnızca özel yerel IP'ye bağlanır, 0.0.0.0 asla kullanılmaz).\n" +
-            "• Tailscale HTTPS (8444) ve yerel Wi-Fi (19876) birlikte çalışır; tüm Host/Origin/60sn soğuma/boyut/bağlantı korumaları aktiftir.";
+            "• Claude 5 saatlik oturum sıfırlanma süresinin (—) olarak kaybolmasına yol açan önbellek/Desktop geçmişi hatası düzeltildi.\n" +
+            "• Oturum sıfırlanma zamanı (ClaudeSessionResetAt) canlı geri sayımla korunur; yeni 5 saatlik pencere başladığında otomatik güncellenir.";
 
         public static string InstallDir
         {

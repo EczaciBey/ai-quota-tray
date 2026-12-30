@@ -171,6 +171,7 @@ namespace AIQuotaTray
         public string ClaudeError = "";
         public int? ClaudeSessionLeft;
         public string ClaudeSessionReset = "—";
+        public string ClaudeSessionResetAt = "";
         public int? ClaudeWeeklyLeft;
         public string ClaudeWeeklyReset = "—";
         public string ClaudeWeeklyResetAt = "";
@@ -354,6 +355,7 @@ namespace AIQuotaTray
                 var cs = GetDouble(d, "ClaudeSessionLeft"); if (cs.HasValue) r.ClaudeSessionLeft = (int)cs.Value;
                 var cw = GetDouble(d, "ClaudeWeeklyLeft"); if (cw.HasValue) r.ClaudeWeeklyLeft = (int)cw.Value;
                 r.ClaudeSessionReset = (GetVal(d, "ClaudeSessionReset") as string) ?? "—";
+                r.ClaudeSessionResetAt = (GetVal(d, "ClaudeSessionResetAt") as string) ?? "";
                 r.ClaudeWeeklyReset = (GetVal(d, "ClaudeWeeklyReset") as string) ?? "—";
                 r.ClaudeWeeklyResetAt = (GetVal(d, "ClaudeWeeklyResetAt") as string) ?? "";
                 var crc = GetDouble(d, "ClaudeResetCredits"); if (crc.HasValue) r.ClaudeResetCredits = (int)crc.Value;
@@ -393,6 +395,7 @@ namespace AIQuotaTray
                     { "ClaudePlan", r.ClaudePlan },
                     { "ClaudeSessionLeft", r.ClaudeSessionLeft },
                     { "ClaudeSessionReset", r.ClaudeSessionReset },
+                    { "ClaudeSessionResetAt", r.ClaudeSessionResetAt },
                     { "ClaudeWeeklyLeft", r.ClaudeWeeklyLeft },
                     { "ClaudeWeeklyReset", r.ClaudeWeeklyReset },
                     { "ClaudeWeeklyResetAt", r.ClaudeWeeklyResetAt },
@@ -434,7 +437,24 @@ namespace AIQuotaTray
             if (!res.ClaudeSessionLeft.HasValue && _lastGood.ClaudeSessionLeft.HasValue)
             {
                 res.ClaudeSessionLeft = _lastGood.ClaudeSessionLeft;
-                res.ClaudeSessionReset = _lastGood.ClaudeSessionReset;
+                if (!string.IsNullOrWhiteSpace(_lastGood.ClaudeSessionResetAt))
+                {
+                    DateTimeOffset sDt;
+                    if (DateTimeOffset.TryParse(_lastGood.ClaudeSessionResetAt, out sDt) && sDt > DateTimeOffset.UtcNow.AddMinutes(-2))
+                    {
+                        res.ClaudeSessionResetAt = _lastGood.ClaudeSessionResetAt;
+                        res.ClaudeSessionReset = FormatReset(_lastGood.ClaudeSessionResetAt);
+                    }
+                    else
+                    {
+                        res.ClaudeSessionResetAt = "";
+                        res.ClaudeSessionReset = "—";
+                    }
+                }
+                else
+                {
+                    res.ClaudeSessionReset = _lastGood.ClaudeSessionReset;
+                }
             }
             if (!res.ClaudeWeeklyLeft.HasValue && _lastGood.ClaudeWeeklyLeft.HasValue)
             {
@@ -631,6 +651,7 @@ namespace AIQuotaTray
                     _lastGood.ClaudePlan = res.ClaudePlan;
                     _lastGood.ClaudeSessionLeft = res.ClaudeSessionLeft;
                     _lastGood.ClaudeSessionReset = res.ClaudeSessionReset;
+                    _lastGood.ClaudeSessionResetAt = res.ClaudeSessionResetAt;
                     _lastGood.ClaudeWeeklyLeft = res.ClaudeWeeklyLeft;
                     _lastGood.ClaudeWeeklyReset = res.ClaudeWeeklyReset;
                     _lastGood.ClaudeWeeklyResetAt = res.ClaudeWeeklyResetAt;
@@ -1029,7 +1050,10 @@ namespace AIQuotaTray
                     double pctUsed = v <= 1.0 ? v * 100.0 : v;
                     res.ClaudeSessionLeft = Math.Max(0, Math.Min(100, (int)Math.Round(100.0 - pctUsed)));
                     if (!string.IsNullOrEmpty(r5) && long.TryParse(r5, out unixSec))
+                    {
                         res.ClaudeSessionReset = FormatUnixReset(unixSec);
+                        res.ClaudeSessionResetAt = DateTimeOffset.FromUnixTimeSeconds(unixSec).UtcDateTime.ToString("yyyy-MM-ddTHH:mm:ssZ");
+                    }
                 }
                 if (!string.IsNullOrEmpty(h7) && double.TryParse(h7, System.Globalization.NumberStyles.Any, System.Globalization.CultureInfo.InvariantCulture, out v))
                 {
@@ -1169,10 +1193,19 @@ namespace AIQuotaTray
                 if (sd.HasValue)
                     res.ClaudeWeeklyLeft = Math.Max(0, Math.Min(100, (int)Math.Round(100.0 - sd.Value)));
 
-                // Keep last known plan name, weekly reset time, and banked reset credits from cache
+                // Keep last known plan name, session/weekly reset times, and banked reset credits from cache
                 if (_lastGood != null)
                 {
                     if (!string.IsNullOrEmpty(_lastGood.ClaudePlan)) res.ClaudePlan = _lastGood.ClaudePlan;
+                    if (!string.IsNullOrWhiteSpace(_lastGood.ClaudeSessionResetAt))
+                    {
+                        DateTimeOffset sDt;
+                        if (DateTimeOffset.TryParse(_lastGood.ClaudeSessionResetAt, out sDt) && sDt > DateTimeOffset.UtcNow.AddMinutes(-2))
+                        {
+                            res.ClaudeSessionResetAt = _lastGood.ClaudeSessionResetAt;
+                            res.ClaudeSessionReset = FormatReset(_lastGood.ClaudeSessionResetAt);
+                        }
+                    }
                     if (!string.IsNullOrWhiteSpace(_lastGood.ClaudeWeeklyResetAt))
                     {
                         res.ClaudeWeeklyResetAt = _lastGood.ClaudeWeeklyResetAt;
@@ -1227,10 +1260,20 @@ namespace AIQuotaTray
                 if ((DateTime.UtcNow - _lastClaudePollUtc).TotalMinutes < 5 && _lastGood != null &&
                     (_lastGood.ClaudeSessionLeft.HasValue || _lastGood.ClaudeWeeklyLeft.HasValue))
                 {
-                    if (TryFetchClaudeFromDesktopHistory(res)) return;
-                    ApplyClaudeCache(res);
-                    res.ClaudeOk = true;
-                    return;
+                    if (TryFetchClaudeFromDesktopHistory(res))
+                    {
+                        bool needSessionReset = res.ClaudeSessionLeft.HasValue && res.ClaudeSessionLeft.Value < 100
+                            && string.IsNullOrWhiteSpace(res.ClaudeSessionResetAt)
+                            && DateTime.UtcNow >= _claudeBackoffUntil
+                            && (DateTime.UtcNow - _lastClaudePollUtc).TotalMinutes >= 1;
+                        if (!needSessionReset) return;
+                    }
+                    else
+                    {
+                        ApplyClaudeCache(res);
+                        res.ClaudeOk = true;
+                        return;
+                    }
                 }
 
                 var root = Dict(Json.DeserializeObject(File.ReadAllText(path, Encoding.UTF8)));
@@ -1338,7 +1381,9 @@ namespace AIQuotaTray
                 if (fhUtil.HasValue)
                 {
                     res.ClaudeSessionLeft = Math.Max(0, Math.Min(100, (int)Math.Round(100.0 - fhUtil.Value)));
-                    res.ClaudeSessionReset = FormatReset(GetVal(fh, "resets_at") as string);
+                    string fhRstIso = GetVal(fh, "resets_at") as string;
+                    res.ClaudeSessionReset = FormatReset(fhRstIso);
+                    res.ClaudeSessionResetAt = fhRstIso ?? "";
                 }
 
                 var sd = Dict(GetVal(data, "seven_day"));
@@ -3627,7 +3672,7 @@ namespace AIQuotaTray
 
     static class AppUpdater
     {
-        public const string CurrentVersion = "1.0.24";
+        public const string CurrentVersion = "1.0.25";
         const string Repo = "EczaciBey/ai-quota-tray";
         static string _notifiedVersion = "";
 
