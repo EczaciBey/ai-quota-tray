@@ -894,6 +894,7 @@ namespace AIQuotaTray
         const string ClaudeUserAgent = "claude-cli/2.1.354 (external, cli)";
         static int _claude429Streak = 0;
         static DateTime _lastClaudePollUtc = DateTime.MinValue;
+        static DateTime _lastClaudeApiDataUtc = DateTime.MinValue;
         static DateTime _lastClaudeCredWriteUtc = DateTime.MinValue;
         static bool _claudeBackoffFromRefresh = false;
         static bool _claudeRefreshExpired = false;
@@ -1074,6 +1075,7 @@ namespace AIQuotaTray
                     }
                     res.ClaudeOk = true;
                     _lastClaudePollUtc = DateTime.UtcNow;
+                    _lastClaudeApiDataUtc = _lastClaudePollUtc;
                     return true;
                 }
                 return false;
@@ -1176,10 +1178,21 @@ namespace AIQuotaTray
                 if (last == null) return false;
 
                 var tMs = GetDouble(last, "t");
-                if (tMs.HasValue)
+                if (!tMs.HasValue) return false;
+                var sampleUtc = new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc).AddMilliseconds(tMs.Value);
+                if ((DateTime.UtcNow - sampleUtc).TotalMinutes > 15) return false;
+                if (_lastClaudeApiDataUtc != DateTime.MinValue && sampleUtc <= _lastClaudeApiDataUtc) return false;
+                if (_lastGood != null)
                 {
-                    var sampleUtc = new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc).AddMilliseconds(tMs.Value);
-                    if ((DateTime.UtcNow - sampleUtc).TotalMinutes > 15) return false;
+                    DateTimeOffset rDt;
+                    if (!string.IsNullOrWhiteSpace(_lastGood.ClaudeSessionResetAt) &&
+                        DateTimeOffset.TryParse(_lastGood.ClaudeSessionResetAt, out rDt) &&
+                        sampleUtc < rDt.UtcDateTime && DateTime.UtcNow >= rDt.UtcDateTime)
+                        return false;
+                    if (!string.IsNullOrWhiteSpace(_lastGood.ClaudeWeeklyResetAt) &&
+                        DateTimeOffset.TryParse(_lastGood.ClaudeWeeklyResetAt, out rDt) &&
+                        sampleUtc < rDt.UtcDateTime && DateTime.UtcNow >= rDt.UtcDateTime)
+                        return false;
                 }
 
                 var u = Dict(GetVal(last, "u"));
@@ -1256,8 +1269,21 @@ namespace AIQuotaTray
                     return;
                 }
 
-                // Respect Anthropic's strict /api/oauth/usage rate limit: at most once every 5 minutes automatically
-                if ((DateTime.UtcNow - _lastClaudePollUtc).TotalMinutes < 5 && _lastGood != null &&
+                // Respect Anthropic's /api/oauth/usage rate limit (~3.5m min interval),
+                // but immediately refresh if a known 5-hour session reset just passed.
+                bool sessionResetPassed = false;
+                if (_lastGood != null && !string.IsNullOrWhiteSpace(_lastGood.ClaudeSessionResetAt))
+                {
+                    DateTimeOffset sDt;
+                    if (DateTimeOffset.TryParse(_lastGood.ClaudeSessionResetAt, out sDt) &&
+                        DateTime.UtcNow >= sDt.UtcDateTime &&
+                        _lastClaudeApiDataUtc < sDt.UtcDateTime &&
+                        DateTime.UtcNow >= _claudeBackoffUntil &&
+                        (DateTime.UtcNow - _lastClaudePollUtc).TotalSeconds >= 30)
+                        sessionResetPassed = true;
+                }
+
+                if (!sessionResetPassed && (DateTime.UtcNow - _lastClaudePollUtc).TotalSeconds < 210 && _lastGood != null &&
                     (_lastGood.ClaudeSessionLeft.HasValue || _lastGood.ClaudeWeeklyLeft.HasValue))
                 {
                     if (TryFetchClaudeFromDesktopHistory(res))
@@ -1375,6 +1401,7 @@ namespace AIQuotaTray
                 _claude429Streak = 0;
                 _claudeBackoffFromRefresh = false;
                 _lastClaudePollUtc = DateTime.UtcNow;
+                _lastClaudeApiDataUtc = _lastClaudePollUtc;
 
                 var fh = Dict(GetVal(data, "five_hour"));
                 var fhUtil = GetDouble(fh, "utilization");
@@ -3672,7 +3699,7 @@ namespace AIQuotaTray
 
     static class AppUpdater
     {
-        public const string CurrentVersion = "1.0.25";
+        public const string CurrentVersion = "1.0.26";
         const string Repo = "EczaciBey/ai-quota-tray";
         static string _notifiedVersion = "";
 

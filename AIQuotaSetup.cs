@@ -16,11 +16,11 @@ namespace AIQuotaSetup
 {
     static class AppInfo
     {
-        public const string Version = "1.0.25";
+        public const string Version = "1.0.26";
         public const string Repo = "EczaciBey/ai-quota-tray";
         public const string DefaultNotes =
-            "• Claude 5 saatlik oturum sıfırlanma süresinin (—) olarak kaybolmasına yol açan önbellek/Desktop geçmişi hatası düzeltildi.\n" +
-            "• Oturum sıfırlanma zamanı (ClaudeSessionResetAt) canlı geri sayımla korunur; yeni 5 saatlik pencere başladığında otomatik güncellenir.";
+            "• Claude Desktop geçmiş dosyasındaki eski kayıtların güncel API verisini (özellikle 5 saatlik sıfırlanma sonrası) ezmesine yol açan hata düzeltildi.\n" +
+            "• 5 saatlik sıfırlanma saati geçtiğinde Claude kotası anında yenilenir; otomatik yenileme aralığı iyileştirildi.";
 
         public static string InstallDir
         {
